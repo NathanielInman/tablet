@@ -573,11 +573,10 @@ fn status(json: bool) -> Result<i32> {
                 ago(t - c.at),
                 c.probes.len() - c.failed(),
                 c.probes.len(),
-                if c.dns_missing.is_empty() {
-                    String::new()
-                } else {
-                    format!(", DNS missing {}", c.dns_missing.join(", "))
-                }
+                p.health
+                    .describe(c)
+                    .map(|d| format!("; {d}"))
+                    .unwrap_or_default()
             );
         }
         if p.signin_url.is_some() {
@@ -619,15 +618,19 @@ fn status(json: bool) -> Result<i32> {
     Ok(0)
 }
 
+/// Asks for a check and returns the snapshot after it.
+fn checked(profile: Option<String>) -> Result<Snapshot> {
+    let r = tablet_core::protocol::request(&Request::Check { profile })?;
+    match (r.error, r.snapshot) {
+        (Some(e), _) => Err(anyhow!(e)),
+        (None, Some(s)) => Ok(*s),
+        (None, None) => Err(anyhow!("the daemon sent no snapshot")),
+    }
+}
+
 fn check(profile: Option<String>) -> Result<i32> {
     ensure_daemon()?;
-    let r = tablet_core::protocol::request(&Request::Check {
-        profile: profile.clone(),
-    })?;
-    if let Some(e) = r.error {
-        return Err(anyhow!(e));
-    }
-    let Some(s) = r.snapshot else { return Ok(1) };
+    let s = checked(profile.clone())?;
     let t = now();
     let mut bad = false;
     let shown: Vec<&ProfileView> = s
@@ -640,7 +643,7 @@ fn check(profile: Option<String>) -> Result<i32> {
         .collect();
     if shown.is_empty() {
         println!("Nothing is connected.");
-        return Ok(if profile.is_some() { VPN_DOWN } else { 0 });
+        return Ok(VPN_DOWN);
     }
     for p in shown {
         println!("{}", profile_line(p, t));
@@ -651,19 +654,37 @@ fn check(profile: Option<String>) -> Result<i32> {
             }
         }
         if let Some(c) = &p.checks {
+            bad |= p.health.degraded();
+            if c.offline {
+                println!("  {:<6}this machine has no default route", "fail");
+            }
             let width = c.probes.iter().map(|p| p.target.len()).max().unwrap_or(0) + 2;
             for pr in &c.probes {
-                bad |= !pr.ok;
+                let around = pr.bypasses(&c.device);
                 println!(
                     "  {:<6}{:<width$}{}",
-                    if pr.ok { "ok" } else { "fail" },
+                    match (pr.ok, around) {
+                        (true, false) => "ok",
+                        (true, true) => "warn",
+                        (false, _) => "fail",
+                    },
                     pr.target,
-                    if pr.ok {
+                    if around {
+                        format!(
+                            "{} ms, but through {} and not {}",
+                            pr.ms,
+                            pr.via.as_deref().unwrap_or_default(),
+                            c.device
+                        )
+                    } else if pr.ok {
                         format!("{} ms", pr.ms)
                     } else {
                         pr.error.clone().unwrap_or_default()
                     }
                 );
+            }
+            if c.probes.is_empty() {
+                println!("  {:<6}no probes: nothing proves the tunnel works", "info");
             }
             match (&c.dns, c.dns_missing.is_empty()) {
                 (Some(d), true) => println!(
@@ -681,10 +702,12 @@ fn check(profile: Option<String>) -> Result<i32> {
                     }
                 ),
                 (Some(_), false) => {
-                    bad = true;
                     println!("  {:<6}DNS is missing {}", "fail", c.dns_missing.join(", "));
                 }
                 (None, _) => {}
+            }
+            if let Some(why) = &c.dns_unknown {
+                println!("  {:<6}DNS was not checked: {why}", "info");
             }
             if c.dns_applied {
                 println!("  {:<6}Tablet set the DNS itself", "note");
@@ -700,7 +723,11 @@ fn check(profile: Option<String>) -> Result<i32> {
                 .unwrap_or_default();
             println!(
                 "  {:<6}traffic: {} in, {} out, {} keepalive timeouts, {} reconnects{quiet}",
-                if p.silent_for.is_some() { "warn" } else { "ok" },
+                match (p.silent_for, p.phase) {
+                    (Some(_), _) => "warn",
+                    (None, Phase::Held) => "ok",
+                    _ => "info",
+                },
                 bytes(sess.stat("BYTES_IN") as f64),
                 bytes(sess.stat("BYTES_OUT") as f64),
                 sess.stat("KEEPALIVE_TIMEOUT"),
@@ -712,7 +739,12 @@ fn check(profile: Option<String>) -> Result<i32> {
 }
 
 fn why(target: &str) -> Result<i32> {
-    let (cfg, _) = Config::load();
+    let (cfg, broken) = Config::load();
+    if let Some(e) = broken {
+        return Err(anyhow!(
+            "the config is broken, so there is no telling which profile that needs: {e}"
+        ));
+    }
     let host = route::host_of(target);
     match route::why(&cfg, target) {
         Route::Unknown => {
@@ -725,48 +757,132 @@ fn why(target: &str) -> Result<i32> {
             println!("{host} does not go through {profile}: {note}");
             Ok(0)
         }
-        Route::Through { profile, zone } => {
+        Route::Through { profiles, zone } => {
             let _ = ensure_daemon();
-            let view = snapshot().and_then(|s| s.profile(&profile).cloned());
-            let t = now();
-            let Some(p) = view else {
-                println!("{host} needs {profile} (zone {zone}); the Tablet daemon did not answer.");
+            let Some(s) = snapshot() else {
+                println!(
+                    "{host} needs {} (zone {zone}); the Tablet daemon did not answer.",
+                    profiles.join(" or ")
+                );
                 return Ok(1);
             };
-            let state = match p.phase {
-                Phase::Held => {
-                    let checked = p
-                        .checks
-                        .as_ref()
-                        .map(|c| {
-                            format!(
-                                ", {}/{} probes answered {}",
-                                c.probes.len() - c.failed(),
-                                c.probes.len(),
-                                ago(t - c.at)
-                            )
-                        })
-                        .unwrap_or_default();
-                    format!(
-                        "{profile} is connected{checked}. If {host} fails, look at the service."
-                    )
-                }
-                Phase::Off => format!(
-                    "{profile} is not connected. This is the VPN, not the service: `tablet need {profile} -- <command>` asks for it."
+            let views: Vec<&ProfileView> = profiles.iter().filter_map(|n| s.profile(n)).collect();
+            let Some(p) = views
+                .iter()
+                .find(|v| v.phase == Phase::Held)
+                .or_else(|| views.iter().find(|v| v.default))
+                .or_else(|| views.first())
+            else {
+                println!(
+                    "{host} needs {} (zone {zone}); the daemon does not know it (yet).",
+                    profiles.join(" or ")
+                );
+                return Ok(1);
+            };
+            // A verdict about a tunnel that is up comes from looking now.
+            let p = if p.phase == Phase::Held {
+                checked(Some(p.name.clone()))?
+                    .profile(&p.name)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                (*p).clone()
+            };
+            let (text, code) = verdict(&host, &p, tablet_core::checks::offline(), now());
+            println!(
+                "{host} needs {} (zone {zone}). {text}",
+                profiles.join(" or ")
+            );
+            Ok(code)
+        }
+    }
+}
+
+/// What to say about a host that needs `p`, and the exit status: 75 when
+/// the VPN (or this machine's network) is why it would fail.
+fn verdict(host: &str, p: &ProfileView, offline: bool, t: f64) -> (String, i32) {
+    use tablet_core::checks::Health;
+    let name = &p.name;
+    if offline && !p.usable {
+        return (
+            format!(
+                "{name} is {}, and this machine has no network (no default route). Neither the VPN nor the service is to blame.",
+                p.phase.label()
+            ),
+            VPN_DOWN,
+        );
+    }
+    let count = p
+        .checks
+        .as_ref()
+        .map(|c| {
+            format!(
+                "{}/{} probes answered {}",
+                c.probes.len() - c.failed(),
+                c.probes.len(),
+                ago(t - c.at)
+            )
+        })
+        .unwrap_or_default();
+    let own = p.checks.as_ref().and_then(|c| {
+        c.probes.iter().find(|pr| {
+            tablet_core::checks::parse_target(&pr.target)
+                .is_ok_and(|(h, _)| h.eq_ignore_ascii_case(host))
+        })
+    });
+    match p.phase {
+        Phase::Held if !p.usable => (
+            match p.health {
+                Health::Unchecked => format!("{name} is connected, but not checked yet."),
+                _ => format!(
+                    "{name} says it is connected, but {count}. This is most likely the VPN, not the service."
                 ),
-                ph => format!(
-                    "{profile} is {} since {}{}. This is the VPN, not the service.",
-                    ph.label(),
-                    when(p.since, t),
-                    p.reason
-                        .as_deref()
-                        .map(|r| format!(": {r}"))
+            },
+            VPN_DOWN,
+        ),
+        Phase::Held => {
+            let text = match (own, p.health) {
+                (Some(pr), _) if !pr.ok => format!(
+                    "{name} is connected and {count}, but {} did not answer ({}). The tunnel works: look at the service.",
+                    pr.target,
+                    pr.error.as_deref().unwrap_or("no answer")
+                ),
+                (_, Health::Unchecked) => format!(
+                    "{name} is connected. It has no probes, so Tablet cannot confirm that it works."
+                ),
+                (_, Health::Bypassed) => format!(
+                    "{name} is connected, but its probes answer without going through it, so they do not confirm that it works."
+                ),
+                (_, Health::Dns) => format!(
+                    "{name} is connected and {count}, but its DNS is missing {}. If {host} does not resolve, that is why.",
+                    p.checks
+                        .as_ref()
+                        .map(|c| c.dns_missing.join(", "))
                         .unwrap_or_default()
                 ),
+                _ => format!("{name} is connected, {count}. If {host} fails, look at the service."),
             };
-            println!("{host} needs {profile} (zone {zone}). {state}");
-            Ok(if p.phase == Phase::Held { 0 } else { VPN_DOWN })
+            let code = if p.health == Health::Dns { VPN_DOWN } else { 0 };
+            (text, code)
         }
+        Phase::Off => (
+            format!(
+                "{name} is not connected. This is the VPN, not the service: `tablet need {name} -- <command>` asks for it."
+            ),
+            VPN_DOWN,
+        ),
+        ph => (
+            format!(
+                "{name} is {} since {}{}. This is the VPN, not the service.",
+                ph.label(),
+                when(p.since, t),
+                p.reason
+                    .as_deref()
+                    .map(|r| format!(": {r}"))
+                    .unwrap_or_default()
+            ),
+            VPN_DOWN,
+        ),
     }
 }
 
@@ -876,10 +992,15 @@ fn need(args: &[String]) -> Result<i32> {
     let Some(view) = snap.profile(&profile) else {
         return Err(anyhow!(unknown_profile(&snap, &profile)));
     };
-    if view.phase != Phase::Held {
+    if !view.usable {
         eprintln!(
-            "tablet: {profile} is {}; asking on the bar (the lamp is amber)",
-            view.phase.label()
+            "tablet: {profile} is {}; {}",
+            view.phase.label(),
+            if view.phase == Phase::Held {
+                "waiting for its checks"
+            } else {
+                "asking on the bar (the lamp is amber)"
+            }
         );
         let timeout = n.timeout.clamp(1, 3600);
         let asked = tablet_core::protocol::request_for(
@@ -1364,6 +1485,53 @@ mod tests {
         assert!(!help_for("connect").contains("--all"));
         assert!(help_for("need").contains("exit 75"));
         assert!(help_for("nothing").is_empty());
+    }
+
+    #[test]
+    fn verdicts() {
+        use tablet_core::checks::{Health, Probe, Report};
+        let probe = |target: &str, ok: bool| Probe {
+            target: target.into(),
+            ok,
+            ..Default::default()
+        };
+        let held = |probes: Vec<Probe>| {
+            let r = Report {
+                probes,
+                ..Default::default()
+            };
+            let health = r.health();
+            ProfileView {
+                name: "work".into(),
+                phase: Phase::Held,
+                usable: !matches!(health, Health::Failing),
+                health,
+                checks: Some(r),
+                ..Default::default()
+            }
+        };
+        let say = |p: &ProfileView| verdict("wiki.corp.example.com", p, false, 0.0);
+        let (text, code) = say(&held(vec![probe("wiki.corp.example.com", true)]));
+        assert!(text.contains("look at the service") && code == 0, "{text}");
+        // Its own probe failing is the service; all of them failing is not.
+        let (text, code) = say(&held(vec![
+            probe("git.corp.example.com:22", true),
+            probe("wiki.corp.example.com", false),
+        ]));
+        assert!(text.contains("look at the service") && code == 0, "{text}");
+        let (text, code) = say(&held(vec![probe("git.corp.example.com:22", false)]));
+        assert!(text.contains("the VPN") && code == VPN_DOWN, "{text}");
+        // No probes is no evidence.
+        let (text, code) = say(&held(vec![]));
+        assert!(text.contains("cannot confirm") && code == 0, "{text}");
+        assert!(!text.contains("look at the service"));
+        let off = ProfileView {
+            name: "work".into(),
+            ..Default::default()
+        };
+        assert_eq!(say(&off).1, VPN_DOWN);
+        let (text, _) = verdict("wiki.corp.example.com", &off, true, 0.0);
+        assert!(text.contains("no network"), "{text}");
     }
 
     #[test]
