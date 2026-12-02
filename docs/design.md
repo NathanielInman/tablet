@@ -462,10 +462,9 @@ pointer on the panel only; while the drawer is open Hyprland binds the mouse
 buttons to a non-consuming event, which reports presses elsewhere, and closing
 gives up the keyboard and the pointer before the close animation. A press on
 the bar icon closes the drawer, and the toggle the bar then sends for that
-press is dropped. Without Hyprland's Lua config (0.55), or with a touch
-screen, the surface takes the pointer everywhere: a click on its own monitor
-closes it and is spent. Before it quits, the drawer takes its binds out of
-Hyprland. Two drawers never run at once: one that finds another listening
+press is dropped. Without Hyprland's Lua config (0.55) the surface takes the
+pointer everywhere: a click on its own monitor closes it and is spent. Two
+drawers never run at once: one that finds another listening
 (a daemon that crashed was started over before its drawer came back) exits.
 
 ## Theme
