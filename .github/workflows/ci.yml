@@ -6,6 +6,7 @@ on:
     # Docs, pictures and notes never change a build.
     paths-ignore:
       - "docs/**"
+      - "!docs/assets/suite.toml"
       - "Pictures/**"
       - "artwork/**"
       - "LICENSE"
@@ -49,6 +50,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Format
         run: cargo fmt --all -- --check
+      - name: The matrix is what suite.toml claims
+        if: runner.os == 'Linux'
+        run: |
+          python3 - <<'EOF'
+          import re, sys, tomllib
+          claimed = set(tomllib.load(open("docs/assets/suite.toml", "rb"))["platforms"])
+          matrix = re.search(r"os: \[(.*?)\]", open(".github/workflows/ci.yml").read()).group(1)
+          names = {"ubuntu": "linux", "macos": "macos", "windows": "windows"}
+          built = {names[o.strip().split("-")[0]] for o in matrix.split(",")}
+          if claimed != built:
+              sys.exit(f"error: suite.toml claims {sorted(claimed)}, CI builds {sorted(built)}")
+          EOF
       - name: Linux libraries
         if: runner.os == 'Linux'
         run: .github/scripts/gtk4-layer-shell.sh

@@ -25,7 +25,7 @@ planned = []
 stow = "tablet"
 # Install from a clean Arch machine, run in order.
 install = [
-  "sudo pacman -S --needed gtk4 gtk4-layer-shell",
+  "sudo pacman -S --needed base-devel git rust gtk4 gtk4-layer-shell",
   "git clone https://github.com/NathanielInman/tablet.git ~/Sites/tablet",
   "cd ~/Sites/tablet && cargo build --release",
   "install -Dm755 target/release/tablet target/release/tablet-board -t ~/.local/bin/",
