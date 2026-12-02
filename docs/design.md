@@ -244,13 +244,18 @@ A check of a profile, on a helper thread:
 2. When the session has a device: the link's `DNS`, `Domains` and
    `DefaultRoute` from systemd-resolved (`GetLink`, then `GetAll` on
    `org.freedesktop.resolve1.Link`). Missing are the profile's `dns`
-   servers that are not on the link and its `zones` that are neither a
-   routing nor a search domain there.
-3. With `apply_dns` and something missing: `SetLinkDNS`, `SetLinkDomains`
-   (each zone routing-only) and `SetLinkDefaultRoute(false)` on the
-   resolve1 manager, then read again. systemd-resolved asks polkit;
-   `packaging/polkit/50-tablet.rules` allows active local `wheel` users.
-   A refusal is reported, never retried in a loop.
+   servers that are not on the link, its `zones` that no routing or search
+   domain there covers (the zone, a domain it is under, or `~.`), and any
+   resolver at all when there are zones and none. When the link cannot be
+   looked at (no systemd-resolved, no such interface) the check says so.
+3. With `apply_dns` and something missing: `SetLinkDNS` and `SetLinkDomains`
+   on the resolve1 manager with what is there plus what is missing (zones
+   routing-only), then read again. What openvpn3 set stays, and the default
+   route is never touched: a link whose domains are all routing-only is not
+   one anyway. systemd-resolved asks polkit;
+   `packaging/polkit/50-tablet.rules` allows active local `wheel` users. A
+   refused change is reported, and not tried again until the link, the
+   profile or the daemon changes.
 
 Checks run 4 seconds after a profile becomes held (not after it recovers
 from stale), every `checks.every` seconds while it is up, 15 seconds after
@@ -450,7 +455,7 @@ running) and `config_error`. Times are Unix seconds.
 | `profile[].default` | `false` | The profile commands mean when none is named; else the first |
 | `profile[].dns` | `[]` | Resolvers the tunnel's link should have (IP addresses) |
 | `profile[].zones` | `[]` | Domains that resolve through the tunnel; also what `why` matches |
-| `profile[].apply_dns` | `false` | Set `dns` and `zones` on the link when they are missing |
+| `profile[].apply_dns` | `false` | Add `dns` and `zones` to the link when they are missing |
 | `profile[].probes` | `[]` | `host:port` (443 when left out) that must answer through the tunnel |
 | `profile[].outside[]` | `[]` | `{ host, note }`: names that never go through it (`*.suffix` allowed) |
 | `bar.icon_on` | `"\U000F0318"` | Glyph while held |

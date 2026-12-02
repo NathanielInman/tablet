@@ -7,6 +7,7 @@
 //! builds and runs there, shows no sessions, and says so in `tablet doctor`.
 
 use anyhow::Result;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 use tablet_core::checks::Dns;
@@ -56,11 +57,17 @@ pub trait Driver: Send + Sync {
     fn start_command(&self, cfg: &Config, ovpn: &Path) -> Result<std::process::Command>;
     /// Ends a session.
     fn disconnect(&self, path: &str) -> Result<()>;
-    /// What the system resolver has on a tunnel interface. `None` when it
-    /// cannot tell.
-    fn link_dns(&self, device: &str) -> Option<Dns>;
-    /// Sets resolvers and routing-only zones on a tunnel interface.
-    fn set_link_dns(&self, device: &str, servers: &[String], zones: &[String]) -> Result<()>;
+    /// What the system resolver has on a tunnel interface, or why that
+    /// cannot be told.
+    fn link_dns(&self, device: &str) -> Result<Dns>;
+    /// Sets a tunnel interface's resolvers and domains (with whether each is
+    /// routing-only), replacing what is there.
+    fn set_link_dns(
+        &self,
+        device: &str,
+        servers: &[IpAddr],
+        domains: &[(String, bool)],
+    ) -> Result<()>;
     /// Whether the client itself is fit to run.
     fn examine(&self, cfg: &DoctorConfig, now: f64) -> Doctor;
     /// Changes when the client may have been updated, so the doctor looks

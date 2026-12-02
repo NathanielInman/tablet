@@ -1256,7 +1256,13 @@ impl Drawer {
                                 c.append(&wrapped(e, &["reason", "bad"]));
                             }
                         }
-                        None => c.append(&label("systemd-resolved is not running", &["dim"])),
+                        None => c.append(&wrapped(
+                            &match &ch.dns_unknown {
+                                Some(why) => format!("not checked: {why}"),
+                                None => "this profile names no resolvers or zones".into(),
+                            },
+                            &["dim"],
+                        )),
                     }
                 }
             }

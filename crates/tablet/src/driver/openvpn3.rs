@@ -10,6 +10,7 @@
 use super::dbus;
 use super::{Driver, Signal, Sink};
 use anyhow::{Result, anyhow};
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -215,12 +216,17 @@ impl Driver for Openvpn3 {
         dbus::session_call(&self.conn, path, "Disconnect")
     }
 
-    fn link_dns(&self, device: &str) -> Option<Dns> {
+    fn link_dns(&self, device: &str) -> Result<Dns> {
         dbus::link_dns(&self.conn, device)
     }
 
-    fn set_link_dns(&self, device: &str, servers: &[String], zones: &[String]) -> Result<()> {
-        dbus::set_link_dns(&self.conn, device, servers, zones)
+    fn set_link_dns(
+        &self,
+        device: &str,
+        servers: &[IpAddr],
+        domains: &[(String, bool)],
+    ) -> Result<()> {
+        dbus::set_link_dns(&self.conn, device, servers, domains)
     }
 
     fn examine(&self, cfg: &DoctorConfig, now: f64) -> Doctor {

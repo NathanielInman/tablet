@@ -261,14 +261,13 @@ pub fn ifindex(device: &str) -> Option<i32> {
         .ok()
 }
 
-/// What systemd-resolved has on a device's link. `None` when resolved is
-/// not running or does not know the device.
-pub fn link_dns(conn: &Connection, device: &str) -> Option<Dns> {
-    let idx = ifindex(device)?;
-    if !has_owner(conn, RESOLVED) {
-        return None;
+/// What systemd-resolved has on a device's link, or why that cannot be told.
+pub fn link_dns(conn: &Connection, device: &str) -> Result<Dns> {
+    let idx = ifindex(device).ok_or_else(|| anyhow!("there is no interface {device}"))?;
+    if owner(conn, RESOLVED)?.is_none() {
+        return Err(anyhow!("systemd-resolved is not running"));
     }
-    let path = link_path(conn, idx).ok()?;
+    let path = link_path(conn, idx)?;
     let reply = call(
         conn,
         RESOLVED,
@@ -276,42 +275,28 @@ pub fn link_dns(conn: &Connection, device: &str) -> Option<Dns> {
         PROPERTIES,
         "GetAll",
         &(RESOLVED_LINK,),
-    )
-    .ok()?;
-    let map: HashMap<String, OwnedVariant> = reply.body().deserialize().ok()?;
-    Some(Dns::from_props(&props(&map)))
+    )?;
+    let map: HashMap<String, OwnedVariant> = reply.body().deserialize()?;
+    Ok(Dns::from_props(&props(&map)))
 }
 
-/// Sets resolvers and routing-only domains on a device's link, and keeps it
-/// out of the default route, as `resolvectl dns/domain/default-route` do.
-/// systemd-resolved asks polkit; the rule in `packaging/polkit` allows it.
+/// Sets resolvers and domains (with whether each is routing-only) on a
+/// device's link, as `resolvectl dns` and `resolvectl domain` do. Both
+/// replace what is there, so hand in all of it. systemd-resolved asks
+/// polkit; the rule in `packaging/polkit` allows it.
 pub fn set_link_dns(
     conn: &Connection,
     device: &str,
-    servers: &[String],
-    zones: &[String],
+    servers: &[std::net::IpAddr],
+    domains: &[(String, bool)],
 ) -> Result<()> {
-    let idx = ifindex(device).ok_or_else(|| anyhow!("no interface {device}"))?;
+    let idx = ifindex(device).ok_or_else(|| anyhow!("there is no interface {device}"))?;
     let addrs: Vec<(i32, Vec<u8>)> = servers
         .iter()
-        .filter_map(|s| s.trim().parse::<std::net::IpAddr>().ok())
         .map(|ip| match ip {
             std::net::IpAddr::V4(v4) => (libc::AF_INET, v4.octets().to_vec()),
             std::net::IpAddr::V6(v6) => (libc::AF_INET6, v6.octets().to_vec()),
         })
-        .collect();
-    let domains: Vec<(String, bool)> = zones
-        .iter()
-        .map(|z| {
-            (
-                z.trim()
-                    .trim_start_matches('~')
-                    .trim_matches('.')
-                    .to_string(),
-                true,
-            )
-        })
-        .filter(|(z, _)| !z.is_empty())
         .collect();
     let denied = |e: zbus::Error| {
         let s = short(&e);
@@ -345,15 +330,6 @@ pub fn set_link_dns(
             RESOLVED_MANAGER,
             "SetLinkDomains",
             &(idx, domains),
-        )
-        .map_err(denied)?;
-        call(
-            conn,
-            RESOLVED,
-            RESOLVED_PATH,
-            RESOLVED_MANAGER,
-            "SetLinkDefaultRoute",
-            &(idx, false),
         )
         .map_err(denied)?;
     }

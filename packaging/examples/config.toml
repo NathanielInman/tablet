@@ -7,7 +7,7 @@
 name = "work"
 ovpn = "~/work.ovpn"
 # Resolvers and domains the tunnel's DNS should have. Tablet checks them
-# while connected; with apply_dns = true it sets them when openvpn3 did not.
+# while connected; with apply_dns = true it adds the missing ones.
 dns = ["10.8.0.2"]
 zones = ["corp.example.com"]
 apply_dns = false

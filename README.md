@@ -64,8 +64,8 @@ That script is what Tablet replaces.
   spots openvpn3 services still running a binary that was replaced.
 - **DNS is checked, and set when you want.** The tunnel's link in
   systemd-resolved must have the profile's resolvers and routing-only zones.
-  With `apply_dns` Tablet sets them itself (through polkit) when openvpn3's
-  netcfg did not, on whatever interface the session reports, so a switch to
+  With `apply_dns` Tablet adds what is missing (through polkit) when openvpn3's
+  netcfg did not, leaving what it did set alone, on whatever interface the session reports, so a switch to
   kernel DCO and a new interface name changes nothing.
 - **Agents ask instead of guessing.** `tablet why <host>` says which profile
   a name needs and whether it is up. `tablet need work -- ./gradlew build`
@@ -121,8 +121,9 @@ drawer and bar module notice that their binary was replaced and switch to the
 new one on the next event; `tablet restart` does it at once.
 
 To let Tablet set a tunnel's DNS (`apply_dns`), install the polkit rule. It
-lets members of `wheel` set DNS servers, domains and the default route on a
-link through systemd-resolved, the same calls `resolvectl` makes:
+lets members of `wheel` set the DNS servers and domains of a link (any link,
+not only the tunnel's) through systemd-resolved without a password, the same
+calls `resolvectl` makes:
 
 ```sh
 sudo install -Dm644 packaging/polkit/50-tablet.rules /etc/polkit-1/rules.d/50-tablet.rules
@@ -182,7 +183,7 @@ ovpn = "~/work.ovpn"
 # What the tunnel's DNS should have; checked while connected.
 dns = ["10.8.0.2"]
 zones = ["corp.example.com"]
-# Set them when openvpn3 did not (needs the polkit rule).
+# Add them when openvpn3 did not (needs the polkit rule).
 apply_dns = false
 # Hosts that must answer through the tunnel; port 443 when left out.
 probes = ["git.corp.example.com:22", "wiki.corp.example.com"]

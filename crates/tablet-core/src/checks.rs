@@ -302,7 +302,8 @@ impl Dns {
 
     /// What is missing compared with what the profile expects; empty when
     /// it all matches. A zone may be set as a routing-only or a search
-    /// domain; either routes its names to the link.
+    /// domain; either routes its names to the link, and so does a domain it
+    /// is under, or `~.` (everything).
     pub fn missing(&self, servers: &[String], zones: &[String]) -> Vec<String> {
         let mut out = vec![];
         for s in servers {
@@ -315,18 +316,55 @@ impl Dns {
                 out.push(format!("resolver {}", s.trim()));
             }
         }
+        if servers.is_empty() && !zones.is_empty() && self.servers.is_empty() {
+            out.push("any resolver".into());
+        }
         for z in zones {
-            let z = z.trim().trim_start_matches('~').trim_matches('.');
-            if !self.domains.iter().any(|d| {
-                d.trim_start_matches('~')
-                    .trim_matches('.')
-                    .eq_ignore_ascii_case(z)
-            }) {
+            let z = crate::route::bare(z);
+            if !z.is_empty() && !self.covers(&z) {
                 out.push(format!("zone {z}"));
             }
         }
         out
     }
+
+    /// Names under `zone` are looked up on this link.
+    fn covers(&self, zone: &str) -> bool {
+        self.domains
+            .iter()
+            .any(|d| is_root(d) || crate::route::under(zone, d))
+    }
+
+    /// The link's DNS with what is missing added, as `(servers, domains)`,
+    /// each domain with whether it is routing-only. What openvpn3 set stays:
+    /// replacing it would take away names the profile does not list.
+    pub fn with(&self, servers: &[String], zones: &[String]) -> (Vec<IpAddr>, Vec<(String, bool)>) {
+        let mut ips: Vec<IpAddr> = self.servers.iter().filter_map(|s| s.parse().ok()).collect();
+        for ip in servers.iter().filter_map(|s| s.trim().parse().ok()) {
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+        let mut domains: Vec<(String, bool)> = self
+            .domains
+            .iter()
+            .map(|d| match d.strip_prefix('~') {
+                Some(rest) => (rest.to_string(), true),
+                None => (d.clone(), false),
+            })
+            .collect();
+        for z in zones.iter().map(|z| crate::route::bare(z)) {
+            if !z.is_empty() && !self.covers(&z) {
+                domains.push((z, true));
+            }
+        }
+        (ips, domains)
+    }
+}
+
+/// `~.`, the routing-only domain everything is under.
+fn is_root(domain: &str) -> bool {
+    domain.starts_with('~') && domain.trim_start_matches('~').trim_matches('.').is_empty()
 }
 
 pub fn ip_from_bytes(b: &[u8]) -> Option<IpAddr> {
@@ -558,6 +596,54 @@ mod tests {
             vec!["resolver 10.8.0.9", "zone other.example.com"]
         );
         assert!(Dns::default().missing(&[], &[]).is_empty());
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn what_a_link_covers() {
+        let dns = |domains: &[&str]| Dns {
+            servers: strings(&["10.8.0.2"]),
+            domains: strings(domains),
+            default_route: None,
+        };
+        let zone = strings(&["*.corp.example.com"]);
+        assert!(dns(&["~."]).missing(&[], &zone).is_empty(), "full tunnel");
+        assert!(dns(&["~example.com"]).missing(&[], &zone).is_empty());
+        assert!(dns(&["corp.example.com"]).missing(&[], &zone).is_empty());
+        assert_eq!(
+            dns(&["~eng.corp.example.com"]).missing(&[], &zone),
+            vec!["zone corp.example.com"]
+        );
+        // A zone with nobody to ask is not looked up at all.
+        let mut none = dns(&["~corp.example.com"]);
+        none.servers.clear();
+        assert_eq!(none.missing(&[], &zone), vec!["any resolver"]);
+    }
+
+    #[test]
+    fn missing_dns_is_added_to_what_is_there() {
+        let have = Dns {
+            servers: strings(&["10.8.0.2", "10.8.0.3"]),
+            domains: strings(&["~example.com", "eng.example.net"]),
+            default_route: Some(true),
+        };
+        let (servers, domains) = have.with(
+            &strings(&["10.8.0.3", "10.8.0.9"]),
+            &strings(&["corp.example.com", "lab.example.org"]),
+        );
+        let ips: Vec<String> = servers.iter().map(|s| s.to_string()).collect();
+        assert_eq!(ips, vec!["10.8.0.2", "10.8.0.3", "10.8.0.9"]);
+        assert_eq!(
+            domains,
+            vec![
+                ("example.com".to_string(), true),
+                ("eng.example.net".to_string(), false),
+                ("lab.example.org".to_string(), true),
+            ]
+        );
     }
 
     #[test]

@@ -49,6 +49,8 @@ struct State {
     due: HashMap<String, Instant>,
     /// Settled agent requests, waiting for their connection to pick them up.
     resolved: HashMap<u64, Result<(), String>>,
+    /// The DNS change that was refused for each profile, and why.
+    refused_dns: HashMap<String, (String, String)>,
     /// Each profile's running `session-start`.
     children: HashMap<String, Running>,
 }
@@ -554,24 +556,44 @@ fn run_checks(d: &Shared, profile: &str) -> Option<Report> {
 
 /// The DNS half of a check.
 fn check_dns(d: &Shared, p: &tablet_core::config::Profile, device: &str, r: &mut Report) {
-    r.dns = d.driver.link_dns(device);
-    if let Some(dns) = &r.dns {
-        r.dns_missing = dns.missing(&p.dns, &p.zones);
-        if p.apply_dns && !r.dns_missing.is_empty() {
-            match d.driver.set_link_dns(device, &p.dns, &p.zones) {
+    let dns = match d.driver.link_dns(device) {
+        Ok(dns) => dns,
+        Err(e) => {
+            if !p.dns.is_empty() || !p.zones.is_empty() {
+                r.dns_unknown = Some(format!("{e:#}"));
+            }
+            return;
+        }
+    };
+    r.dns_missing = dns.missing(&p.dns, &p.zones);
+    if p.apply_dns && !r.dns_missing.is_empty() {
+        let (servers, domains) = dns.with(&p.dns, &p.zones);
+        // What was refused once is refused again: not until the link, the
+        // profile or the daemon changes.
+        let attempt = format!("{device} {servers:?} {domains:?}");
+        let refused = d.lock().refused_dns.get(&p.name).cloned();
+        match refused.filter(|(a, _)| *a == attempt) {
+            Some((_, why)) => r.dns_error = Some(why),
+            None => match d.driver.set_link_dns(device, &servers, &domains) {
                 Ok(()) => {
                     r.dns_applied = true;
-                    r.dns = d.driver.link_dns(device);
-                    r.dns_missing = r
-                        .dns
-                        .as_ref()
-                        .map(|x| x.missing(&p.dns, &p.zones))
-                        .unwrap_or_default();
+                    if let Ok(after) = d.driver.link_dns(device) {
+                        r.dns_missing = after.missing(&p.dns, &p.zones);
+                        r.dns = Some(after);
+                        return;
+                    }
                 }
-                Err(e) => r.dns_error = Some(format!("{e:#}")),
-            }
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    d.lock()
+                        .refused_dns
+                        .insert(p.name.clone(), (attempt, why.clone()));
+                    r.dns_error = Some(why);
+                }
+            },
         }
     }
+    r.dns = Some(dns);
 }
 
 /// Runs checks when they are due: a few seconds after a tunnel comes up,
@@ -1590,6 +1612,7 @@ pub fn run() -> Result<i32> {
             board_started: None,
             due: HashMap::new(),
             resolved: HashMap::new(),
+            refused_dns: HashMap::new(),
             children: HashMap::new(),
         }),
         cv: Condvar::new(),

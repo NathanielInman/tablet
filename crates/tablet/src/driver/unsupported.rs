@@ -3,6 +3,7 @@
 
 use super::{Driver, Sink};
 use anyhow::{Result, anyhow};
+use std::net::IpAddr;
 use std::path::Path;
 use tablet_core::checks::Dns;
 use tablet_core::config::{Config, DoctorConfig};
@@ -44,11 +45,16 @@ impl Driver for Unsupported {
         Err(not_yet())
     }
 
-    fn link_dns(&self, _device: &str) -> Option<Dns> {
-        None
+    fn link_dns(&self, _device: &str) -> Result<Dns> {
+        Err(not_yet())
     }
 
-    fn set_link_dns(&self, _device: &str, _servers: &[String], _zones: &[String]) -> Result<()> {
+    fn set_link_dns(
+        &self,
+        _device: &str,
+        _servers: &[IpAddr],
+        _domains: &[(String, bool)],
+    ) -> Result<()> {
         Err(not_yet())
     }
 
