@@ -4,9 +4,9 @@
 An 18 second loop on the same desktop as Roundhouse's, Switchyard's,
 Tannoy's and Timetable's heroes, under the floating Platform bar. An agent
 in a terminal runs `tablet need work` and the Tablet lamp turns amber; a
-right-click opens the drawer with the request; Connect starts openvpn3,
-the web sign-in finishes in the browser, the lamp goes frost and the build
-runs. Then the server goes quiet: the probes fail, the lamp and the drawer
+click opens the drawer with the request; Connect starts openvpn3, the web
+sign-in finishes in the browser, the lamp goes plain, then frost once the
+probes answered, and the build runs. Then the server goes quiet: the probes fail, the lamp and the drawer
 turn orange (stale), Reconnect brings it back, and the Checks and History
 tabs show the probes, the tunnel's DNS and what happened. A click outside
 closes the drawer.
@@ -35,7 +35,7 @@ PILL, PILL_LINE, PILL_ON = "#24262a", "#3a404d", "#3c4651"
 BAR_FG, BRIGHT, BAR_DIM = "#c5c8c6", "#d8dee9", "#616e88"
 PANEL, PANEL_LINE, WELL = "#1e2024", "#41464e", "#15171a"
 TILE, TILE_LINE, HOVER = "#25282c", "#2f3237", "#33373d"
-FG, DIM, IDLE = "#c5c8c6", "#7c838e", "#555b64"
+FG, DIM, IDLE = "#c5c8c6", "#9aa0aa", "#7c838e"
 FROST, GO, AMBER, ORANGE, RED, PURPLE = "#88c0d0", "#a3be8c", "#ebcb8b", "#d08770", "#bf616a", "#b48ead"
 FONT = "JetBrains Mono, DejaVu Sans Mono, Menlo, Consolas, monospace"
 
@@ -43,10 +43,10 @@ FONT = "JetBrains Mono, DejaVu Sans Mono, Menlo, Consolas, monospace"
 ALT = (
     "A floating waybar of frosted pills: workspaces, the window title, Tannoy's song, then the lamps, where "
     "Tablet's network lamp is dim. In a terminal an agent runs tablet need work for a Gradle build, and the lamp "
-    "turns amber with the word asked. A right-click opens the Tablet drawer out of it: the agent's request with "
+    "turns amber with the word asked. A click opens the Tablet drawer out of it: the agent's request with "
     "its command, directory and unverified reason, and Connect work. A click on Connect turns the lamp into a "
-    "pulsing ellipsis, then sign in while a browser finishes the web sign-in, then frost: the drawer holds work "
-    "with its traffic graph and both probes answering, and the build runs in the terminal. The server goes quiet: "
+    "pulsing ellipsis, then sign in while a browser finishes the web sign-in, then frost once both probes "
+    "answered: the drawer holds work with its traffic graph, and the build runs in the terminal. The server goes quiet: "
     "the probes fail twice, the lamp says stale in orange and the drawer explains that openvpn3 says connected "
     "but nothing answers. A click on Reconnect brings it back. The Checks tab shows both probes, the resolvers "
     "and routing-only zones on tun0 and openvpn3's counters; the History tab shows connected, stale, reconnected "
@@ -120,6 +120,7 @@ LAMPS = {
     "asking": (AMBER, "asked", "asked"),
     "connecting": (AMBER, "…", "connecting"),
     "signin": (AMBER, "sign in", "sign in"),
+    "unchecked": (BAR_FG, "", "not proven"),
     "held": (FROST, "", "held"),
     "stale": (ORANGE, "stale", "stale"),
     "dropped": (RED, "dropped", "dropped"),
@@ -143,14 +144,12 @@ class Probe:
 PROBES_OK = (Probe("git.corp.example.com:22", True, "31 ms"), Probe("wiki.corp.example.com:443", True, "44 ms"))
 PROBES_BAD = (Probe("git.corp.example.com:22", False, "timed out"), Probe("wiki.corp.example.com:443", False, "timed out"))
 HISTORY = (
-    ("14:32", "work reconnected", FROST, "vpn.example.com"),
-    ("14:31", "work stale", ORANGE, "openvpn3 says connected, but all 2 probes failed twice"),
-    ("14:28", "work connected", FROST, "vpn.example.com"),
-    ("Thu 18:20", "work disconnected", IDLE, ""),
-    ("Thu 11:40", "work reconnecting", AMBER, "lost the server, reconnecting"),
-    ("Wed 07:14", "work failed", RED, "the server refused the sign-in (AUTH_FAILED)"),
-    ("Nov 4", "openvpn3 repaired", FROST, "openvpn3 is fine (8 binaries link)"),
-    ("Nov 4", "openvpn3 broken", RED, "libprotobuf.so.36.0.0 is missing"),
+    ("14:32", "work connected", FROST, ""),
+    ("14:31", "work stale", ORANGE, "openvpn3 says connected, but all 2 probes failed twice in a row"),
+    ("14:28", "work connected", FROST, ""),
+    ("yesterday 18:20", "work disconnected", DIM, ""),
+    ("yesterday 11:40", "work reconnecting", AMBER, "lost the server, reconnecting"),
+    ("Nov 4 07:14", "work failed", RED, "the server refused the sign-in (AUTH_FAILED)"),
 )
 
 
@@ -160,7 +159,7 @@ class Board:
     tab: str = "now"  # now, checks, doctor, history
     phase: str = "held"  # the work profile's phase: a PHASE key
     ask: bool = False  # an agent's request waits above the tabs
-    big: str = "2m"  # the card's big line
+    big: str = "2m"  # the card's big line: for how long, or a whole sentence
     reason: str = ""  # the card's reason, in the phase's color
     probes: tuple = PROBES_OK
     graph: tuple = field(default=(3, 5, 4, 9, 14, 11, 22, 18, 12, 16, 26, 30, 21, 17, 24, 28, 33, 27, 19, 23))
@@ -187,7 +186,29 @@ def _card(o, y, h, stroke=TILE_LINE, fill=TILE, fill_op=1.0):
 
 
 def _label(x, y, s, fill=DIM, anchor="start"):
-    return tx(x, y, s, 10, fill, 700, anchor, 1)
+    return tx(x, y, s, 10.5, fill, 700, anchor, 1)
+
+
+def _headline(b):
+    """view::headline: what it is and for how long. Nothing while off."""
+    if b.phase == "off":
+        return ""
+    if b.phase == "signin":
+        return "sign in to go on"
+    return f"{PHASE[b.phase][1]} {b.big.rstrip('…')}"
+
+
+def _footer(b):
+    """view::footer: what the keys do right now."""
+    enter = "accept" if b.ask else {"off": "connect", "signin": "open sign-in", "stale": "reconnect"}.get(b.phase)
+    keys = [f"Enter {enter}"] if enter else []
+    if b.ask:
+        keys.append("n not now")
+    if b.phase not in ("off", "stale"):
+        keys.append("r reconnect")
+    if b.phase in ("held", "stale"):
+        keys.append("k check")
+    return " · ".join(keys + ["1-4 tabs", "Esc close"])
 
 
 def _buttons(o, spots, x, y, names, primary_color=FROST):
@@ -236,14 +257,14 @@ def _tabs(o, spots, y, tab, alert=False):
         x = P + i * (w + 6)
         on = key == tab
         if on:
-            o.append(f'<rect x="{x:.1f}" y="{y}" width="{w:.1f}" height="{TABS_H}" rx="7" fill="{FROST}" fill-opacity=".75"/>')
+            o.append(f'<rect x="{x:.1f}" y="{y}" width="{w:.1f}" height="{TABS_H}" rx="7" fill="{FROST}"/>')
         color = WELL if on else (RED if key == "doctor" and alert else DIM)
         o.append(tx(x + w / 2, y + 17.5, name, 11.5, color, 700 if on else 400, "middle"))
         spots[f"tab:{key}"] = (x, y, w, TABS_H)
 
 
 def _now_h(b):
-    h = CP + 14 + LINE + 30 + LINE + 16
+    h = CP + 14 + (LINE + 26 if _headline(b) else 0) + LINE + 16
     reason = textwrap.wrap(b.reason, REASON_COLS) if b.reason else []
     h += (LINE + 16 * len(reason)) if reason else 0
     if b.phase in ("held", "stale"):
@@ -264,13 +285,15 @@ def _now(o, spots, y, b):
         _card(o, y, h)
     x, cy = P + CP, y + CP + 10
     o.append(_label(x, cy, "WORK · DEFAULT"))
-    o.append(_label(P + IW - CP, cy, label, color, "end"))
-    cy += 4 + LINE + 26
-    o.append(tx(x, cy, b.big, 24, IDLE if b.phase == "off" else color, 700))
+    if _headline(b):
+        cy += 4 + LINE + 22
+        o.append(tx(x, cy, _headline(b), 20, color, 700))
+    else:
+        o.append(_label(P + IW - CP, cy, label, DIM, "end"))
     cy += 4 + LINE + 12
-    sub = {"off": "~/work.ovpn", "connecting": "", "signin": "", "held": "tun0 · udp · session from 14:28", "stale": "tun0 · udp · session from 14:28"}[b.phase]
+    sub = {"off": "~/work.ovpn", "connecting": "", "signin": "", "held": "tun0 · udp · session from 14:28", "stale": "tun0 · udp · connected 14:28"}[b.phase]
     if b.phase in ("connecting", "signin"):
-        sub = "vpn.example.com"
+        sub = "udp · session from 14:28"
     o.append(tx(x, cy, sub, 12, DIM))
     cy += 4
     for line in textwrap.wrap(b.reason, REASON_COLS) if b.reason else []:
@@ -293,17 +316,19 @@ def _now(o, spots, y, b):
         o.append(tx(x, cy, down, 12, FG))
         o.append(tx(x + text_w(down, 12) + 12, cy, up, 12, DIM))
         n = sum(p.ok for p in b.probes)
-        o.append(tx(P + IW - CP, cy, f"{n}/{len(b.probes)} probes ok just now", 12, DIM, anchor="end"))
+        if b.lamp != "unchecked":
+            o.append(tx(P + IW - CP, cy, f"{n}/{len(b.probes)} probes ok just now", 12, DIM, anchor="end"))
         cy += 4
     by = cy + LINE
     if b.phase == "off":
-        _buttons(o, spots, x, by, [("card:connect", "Connect", True)])
+        # One primary button in the whole panel: a request has it.
+        _buttons(o, spots, x, by, [("card:connect", "Connect", not b.ask)])
     elif b.phase in ("connecting",):
         _buttons(o, spots, x, by, [("card:cancel", "Cancel", False)])
     elif b.phase == "signin":
         _buttons(o, spots, x, by, [("card:signin", "Open sign-in", True), ("card:cancel", "Cancel", False)])
     elif b.phase == "held":
-        _buttons(o, spots, x, by, [("card:disconnect", "Disconnect", False), ("card:reconnect", "Reconnect", False), ("card:check", "Check now", False)])
+        _buttons(o, spots, x, by, [("card:check", "Check now", False), ("card:reconnect", "Reconnect", False), ("card:disconnect", "Disconnect", False)])
     else:
         _buttons(o, spots, x, by, [("card:reconnect", "Reconnect", True), ("card:check", "Check now", False), ("card:disconnect", "Disconnect", False)], AMBER)
     return h
@@ -352,8 +377,16 @@ def _checks(o, spots, y, b):
     return h
 
 
+def _history_lines():
+    """A line for each entry, and under it what there is to say."""
+    for when, what, color, detail in HISTORY:
+        yield ("what", when, what, color)
+        for line in textwrap.wrap(detail, 48) if detail else []:
+            yield ("detail", line)
+
+
 def _history_h():
-    return CP + 14 + LINE + len(HISTORY) * 20 + CP
+    return CP + 14 + LINE + sum(20 if l[0] == "what" else 18 for l in _history_lines()) + CP
 
 
 def _history(o, y):
@@ -363,15 +396,14 @@ def _history(o, y):
     o.append(_label(x, cy, "WHAT HAPPENED"))
     o.append(_label(P + IW - CP, cy, "NEWEST FIRST", anchor="end"))
     cy += 4 + LINE
-    for when, what, color, detail in HISTORY:
-        cy += 20
-        o.append(tx(x, cy - 6, when, 12, DIM))
-        o.append(tx(x + 80, cy - 6, what, 12, color, 700))
-        dx = x + 80 + text_w(what, 12) + 8
-        room = int((P + IW - CP - dx) / 7.2)
-        if detail and room > 3:
-            d = detail if len(detail) <= room else detail[: room - 1] + "…"
-            o.append(tx(dx, cy - 6, d, 12, DIM))
+    for line in _history_lines():
+        if line[0] == "what":
+            cy += 20
+            o.append(tx(x, cy - 6, line[2], 12, line[3], 700))
+            o.append(tx(P + IW - CP, cy - 6, line[1], 12, DIM, anchor="end"))
+        else:
+            cy += 18
+            o.append(tx(x, cy - 6, line[1], 12, DIM))
     return h
 
 
@@ -412,7 +444,7 @@ def draw_drawer(b):
     else:
         y += _history(o, y)
     y += GAP
-    o.append(tx(P, y + 10, "Enter connect · r reconnect · k check · 1-4 tabs · Esc close", 10.5, DIM))
+    o.append(tx(P, y + 10, _footer(b), 10.5, DIM))
     return "".join(o), h, spots
 
 
@@ -430,13 +462,15 @@ def center(spot):
 
 # The story, in seconds.
 ASK = 0.8  # the agent runs `tablet need work`
-CLICK_LAMP, OPEN = 1.5, 1.58  # a right-click on the lamp
+CLICK_LAMP, OPEN = 1.5, 1.58  # a click on the lamp
 CLICK_CONNECT = 3.1
 SIGNIN = 4.0
-HELD = 5.2
+HELD = 5.2  # connected, and not checked yet
+PROVEN = 5.9  # both probes answered
 STALE = 7.6
 CLICK_RECONNECT = 9.4
 HELD2 = 10.4
+PROVEN2 = 10.9
 CLICK_CHECKS = 11.6
 CLICK_HISTORY = 13.6
 CLICK_OUT, CLOSED = 15.6, 16.05
@@ -571,12 +605,12 @@ term(ty, "● I'll build it; Nexus is on the corporate VPN.", DIM)
 ty += 26
 term(ty, "$ tablet need work --reason \"Nexus only answers on the VPN\" \\", FROST, [(0.3, RESET)])
 term(ty + 19, "    -- ./gradlew assemble", FROST, [(0.3, RESET)])
-term(ty + 42, "tablet: work is not connected; asking on the bar", AMBER, [(ASK, RESET)])
+term(ty + 42, "tablet: work is off; asking on the bar", AMBER, [(ASK, RESET)])
 term(ty + 61, "        (the lamp is amber)", AMBER, [(ASK, RESET)])
-term(ty + 84, "tablet: work is connected; running ./gradlew assemble", GO, [(HELD + 0.2, RESET)])
-term(ty + 107, "> Task :app:compileKotlin", DIM, [(HELD + 0.7, RESET)])
-term(ty + 126, "> Task :app:assemble", DIM, [(HELD + 1.3, RESET)])
-term(ty + 149, "BUILD SUCCESSFUL in 41s", GO, [(HELD + 2.0, RESET)], 700)
+term(ty + 84, "tablet: work is connected; running ./gradlew assemble", GO, [(PROVEN + 0.2, RESET)])
+term(ty + 107, "> Task :app:compileKotlin", DIM, [(PROVEN + 0.6, RESET)])
+term(ty + 126, "> Task :app:assemble", DIM, [(PROVEN + 1.0, RESET)])
+term(ty + 149, "BUILD SUCCESSFUL in 41s", GO, [(PROVEN + 1.5, RESET)], 700)
 
 # The browser finishing the web sign-in openvpn3 opened.
 BX_, BY_, BW_, BH_ = 640, 120, 300, 170
@@ -662,7 +696,8 @@ LAMP_STATES = [  # (lamp, spans)
     ("asking", [(ASK, CLICK_CONNECT + LAG)]),
     ("connecting", [(CLICK_CONNECT + LAG, SIGNIN), (CLICK_RECONNECT + LAG, HELD2)]),
     ("signin", [(SIGNIN, HELD)]),
-    ("held", [(HELD, STALE), (HELD2, RESET)]),
+    ("unchecked", [(HELD, PROVEN), (HELD2, PROVEN2)]),
+    ("held", [(PROVEN, STALE), (PROVEN2, RESET)]),
     ("stale", [(STALE, CLICK_RECONNECT + LAG)]),
 ]
 LAMP = 16 + GW
@@ -686,7 +721,7 @@ for lamp, spans in LAMP_STATES:
     add(f'<circle cx="{cx[2]}" cy="{CY}" r="5.5" fill="none" stroke="{BAR_DIM}" stroke-width="1.6"/>')
     pulse = ' class="pulse"' if lamp in ("asking", "connecting", "signin") else ""
     add(f"<g{pulse}>")
-    add(g_lan(cx[3], CY, color, connected=lamp in ("held",)))
+    add(g_lan(cx[3], CY, color, connected=lamp in ("held", "unchecked")))
     if word:
         add(tx(cx[3] + GW / 2 + CW, MID, word, BAR_SIZE, color))
     add("</g>")
@@ -702,15 +737,17 @@ for lamp, spans in LAMP_STATES:
     add("</g>")
 
 # ---------------------------------------------------------------- the drawer
+NEW = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 5, 9)  # traffic of a tunnel just up
 STATES = [  # (board, spans)
-    (Board("asking", phase="off", ask=True, big="off"), [(0, CLICK_CONNECT + LAG)]),
-    (Board("connecting", phase="connecting", big="1s…", reason="starting openvpn3"), [(CLICK_CONNECT + LAG, SIGNIN)]),
-    (Board("signin", phase="signin", big="waiting on you", reason="waiting for the web sign-in"), [(SIGNIN, HELD)]),
-    (Board("held", big="0s"), [(HELD, STALE)]),
-    (Board("stale", phase="stale", big="3m", probes=PROBES_BAD,
+    (Board("asking", phase="off", ask=True), [(0, CLICK_CONNECT + LAG)]),
+    (Board("connecting", phase="connecting", big="1s", reason="starting openvpn3"), [(CLICK_CONNECT + LAG, SIGNIN)]),
+    (Board("signin", phase="signin", reason="waiting for the web sign-in"), [(SIGNIN, HELD)]),
+    (Board("unchecked", big="1s", reason="", graph=NEW), [(HELD, PROVEN)]),
+    (Board("held", big="4s", graph=NEW), [(PROVEN, STALE)]),
+    (Board("stale", phase="stale", big="1m", probes=PROBES_BAD,
            reason=STALE_REASON, graph=STALE_GRAPH), [(STALE, CLICK_RECONNECT + LAG)]),
-    (Board("connecting", phase="connecting", big="1s…", reason="starting openvpn3"), [(CLICK_RECONNECT + LAG, HELD2)]),
-    (Board("held", big="1s", graph=(0, 0, 0, 1, 0, 3, 9, 14, 11, 22, 18, 12, 16, 26, 30, 21, 17, 24, 28, 31)), [(HELD2, CLICK_CHECKS + LAG)]),
+    (Board("connecting", phase="connecting", big="1s", reason="starting openvpn3"), [(CLICK_RECONNECT + LAG, HELD2)]),
+    (Board("held", big="4s", graph=NEW), [(HELD2, CLICK_CHECKS + LAG)]),
     (Board("held", tab="checks"), [(CLICK_CHECKS + LAG, CLICK_HISTORY + LAG)]),
     (Board("held", tab="history"), [(CLICK_HISTORY + LAG, T)]),
 ]
@@ -734,7 +771,7 @@ for i, (b, spans) in enumerate(STATES):
     svg, h, spots = draw_drawer(b)
     SPOTS.append((spots, DH - h))
     end = spans[0][1] + 0.04 if i + 1 < len(STATES) else T
-    group(fade([(spans[0][0], end)], 0.04, 0.01), b.lamp == "held" and b.tab == "now" and b.big == "0s")
+    group(fade([(spans[0][0], end)], 0.04, 0.01), i == 4)
     add(f'<g transform="translate(0,{DH - h})">{svg}</g>')
     add("</g>")
 
@@ -752,9 +789,9 @@ def flash(i, name, t):
 
 
 flash(0, "connect", CLICK_CONNECT)
-flash(4, "card:reconnect", CLICK_RECONNECT)
-flash(6, "tab:checks", CLICK_CHECKS)
-flash(7, "tab:history", CLICK_HISTORY)
+flash(5, "card:reconnect", CLICK_RECONNECT)
+flash(7, "tab:checks", CLICK_CHECKS)
+flash(8, "tab:history", CLICK_HISTORY)
 add("</g></g>")
 
 # ---------------------------------------------------------------- cursor
@@ -766,9 +803,9 @@ def screen(p):
 
 lamp_c = (LAMP_X, CY)
 connect_c = screen(spot(0, "connect"))
-reconnect_c = screen(spot(4, "card:reconnect"))
-checks_c = screen(spot(6, "tab:checks"))
-history_c = screen(spot(7, "tab:history"))
+reconnect_c = screen(spot(5, "card:reconnect"))
+checks_c = screen(spot(7, "tab:checks"))
+history_c = screen(spot(8, "tab:history"))
 rest = (DX - 60, DY + 120)
 outside = (DX - 140, 430)
 clicks = [(CLICK_LAMP, *lamp_c), (CLICK_CONNECT, *connect_c), (CLICK_RECONNECT, *reconnect_c), (CLICK_CHECKS, *checks_c),
