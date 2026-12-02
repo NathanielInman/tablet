@@ -89,6 +89,15 @@ impl Doctor {
     }
 }
 
+/// The class (32 or 64 bits) and the machine of a little-endian ELF file. A
+/// library only counts for a binary that has the same.
+pub fn elf_kind(data: &[u8]) -> Option<(u8, u16)> {
+    if data.len() < 64 || &data[..4] != b"\x7fELF" || data[5] != 1 {
+        return None;
+    }
+    Some((data[4], u16::from_le_bytes([data[18], data[19]])))
+}
+
 /// The `DT_NEEDED` sonames and the `DT_RUNPATH`/`DT_RPATH` directories of a
 /// 64- or 32-bit little-endian ELF file. `None` when it is not one (a
 /// script, a static binary has no needs and returns empty lists).
@@ -218,7 +227,13 @@ fn read_ld_conf(root: &Path, file: &Path, dirs: &mut Vec<PathBuf>, depth: u8) {
             continue;
         }
         if let Some(pattern) = line.strip_prefix("include") {
-            for f in glob_conf(root, pattern.trim()) {
+            let pattern = pattern.trim();
+            // A relative one is next to the file that includes it.
+            let at = match pattern.strip_prefix('/') {
+                Some(rest) => root.join(rest),
+                None => file.parent().unwrap_or(root).join(pattern),
+            };
+            for f in glob_conf(&at) {
                 read_ld_conf(root, &f, dirs, depth + 1);
             }
         } else {
@@ -229,8 +244,7 @@ fn read_ld_conf(root: &Path, file: &Path, dirs: &mut Vec<PathBuf>, depth: u8) {
 
 /// `include /etc/ld.so.conf.d/*.conf`: the only glob ld.so.conf uses is a
 /// `*` in the file name.
-fn glob_conf(root: &Path, pattern: &str) -> Vec<PathBuf> {
-    let p = root.join(pattern.trim_start_matches('/'));
+fn glob_conf(p: &Path) -> Vec<PathBuf> {
     let (Some(dir), Some(name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) else {
         return vec![];
     };
@@ -274,30 +288,121 @@ pub fn binaries(paths: &[String]) -> Vec<PathBuf> {
     out
 }
 
-/// Libraries `binary` needs that are nowhere the linker would look.
-pub fn missing_for(binary: &Path, dirs: &[PathBuf]) -> Vec<String> {
-    let Ok(data) = std::fs::read(binary) else {
-        return vec![];
-    };
-    let Some((needed, runpath)) = elf_needs(&data) else {
-        return vec![];
-    };
-    let origin = binary.parent().unwrap_or(Path::new("/"));
-    let mut search: Vec<PathBuf> = runpath
-        .iter()
-        .map(|p| PathBuf::from(p.replace("$ORIGIN", &origin.display().to_string())))
-        .collect();
-    search.extend(dirs.iter().cloned());
-    needed
-        .into_iter()
-        .filter(|lib| {
-            // A needed entry with a slash is a path of its own.
-            if lib.contains('/') {
-                return !Path::new(lib).exists();
-            }
-            !search.iter().any(|d| d.join(lib).exists())
+/// What the linker has to know of one file.
+#[derive(Debug, Clone)]
+struct Elf {
+    kind: (u8, u16),
+    needed: Vec<String>,
+    /// Its run path, with `$ORIGIN` as the directory it is in.
+    paths: Vec<PathBuf>,
+}
+
+impl Elf {
+    fn read(file: &Path) -> Option<Elf> {
+        let data = std::fs::read(file).ok()?;
+        let kind = elf_kind(&data)?;
+        let (needed, paths) = elf_needs(&data)?;
+        let origin = file
+            .parent()
+            .unwrap_or(Path::new("/"))
+            .display()
+            .to_string();
+        Some(Elf {
+            kind,
+            needed,
+            paths: paths
+                .iter()
+                .map(|p| PathBuf::from(p.replace("${ORIGIN}", &origin).replace("$ORIGIN", &origin)))
+                .collect(),
         })
-        .collect()
+    }
+}
+
+/// Finds what binaries need, reading each file once.
+#[derive(Default)]
+pub struct Linker {
+    dirs: Vec<PathBuf>,
+    read: std::collections::HashMap<PathBuf, Option<Elf>>,
+}
+
+impl Linker {
+    /// `dirs`: where the dynamic linker looks besides a file's own run path.
+    pub fn new(dirs: Vec<PathBuf>) -> Linker {
+        Linker {
+            dirs,
+            read: Default::default(),
+        }
+    }
+
+    fn elf(&mut self, file: &Path) -> Option<Elf> {
+        self.read
+            .entry(file.to_path_buf())
+            .or_insert_with(|| Elf::read(file))
+            .clone()
+    }
+
+    /// Libraries `binary` needs, itself or through one it needs, that are
+    /// nowhere the linker would look.
+    pub fn missing_for(&mut self, binary: &Path) -> Vec<String> {
+        let Some(top) = self.elf(binary) else {
+            return vec![];
+        };
+        let kind = top.kind;
+        // A run path that is handed down is looked in for everything below:
+        // saying a library is missing that is not would refuse a connect.
+        let mut paths = top.paths.clone();
+        let mut todo = top.needed;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut missing = vec![];
+        while let Some(lib) = todo.pop() {
+            if !seen.insert(lib.clone()) {
+                continue;
+            }
+            match self.find(&lib, kind, &paths) {
+                Found::Elf(e) => {
+                    paths.extend(e.paths);
+                    todo.extend(e.needed);
+                }
+                // There, but not for this user to read.
+                Found::Unreadable => {}
+                Found::Nowhere => missing.push(lib),
+            }
+        }
+        missing.sort();
+        missing
+    }
+
+    fn find(&mut self, lib: &str, kind: (u8, u16), paths: &[PathBuf]) -> Found {
+        // A needed entry with a slash is a path of its own.
+        let at: Vec<PathBuf> = if lib.contains('/') {
+            vec![PathBuf::from(lib)]
+        } else {
+            paths
+                .iter()
+                .chain(&self.dirs)
+                .map(|d| d.join(lib))
+                .collect()
+        };
+        let mut unreadable = false;
+        for f in at.into_iter().filter(|f| f.exists()) {
+            match self.elf(&f) {
+                Some(e) if e.kind == kind => return Found::Elf(e),
+                Some(_) => {}
+                None => unreadable |= std::fs::File::open(&f).is_err(),
+            }
+        }
+        if unreadable {
+            Found::Unreadable
+        } else {
+            Found::Nowhere
+        }
+    }
+}
+
+enum Found {
+    Elf(Elf),
+    Unreadable,
+    Nowhere,
 }
 
 /// The start time of a process in Unix seconds, from `/proc/<pid>/stat`
@@ -348,8 +453,10 @@ pub fn outdated_services(proc_root: &Path) -> Vec<String> {
         };
         let argv0 = String::from_utf8_lossy(cmdline.split(|b| *b == 0).next().unwrap_or_default())
             .into_owned();
-        let name = argv0.rsplit('/').next().unwrap_or_default().to_string();
-        if !name.starts_with("openvpn3-service-") || !argv0.starts_with('/') {
+        let Some(name) = service_name(&argv0) else {
+            continue;
+        };
+        if !system_process(&e.path()) {
             continue;
         }
         let Some(start) = std::fs::read_to_string(e.path().join("stat"))
@@ -358,18 +465,64 @@ pub fn outdated_services(proc_root: &Path) -> Vec<String> {
         else {
             continue;
         };
-        let written = std::fs::metadata(&argv0)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs_f64());
         // A second of slack for clocks and file systems that round.
-        if written.is_some_and(|w| w > start + 1.0) && !out.contains(&name) {
+        if written(Path::new(&argv0)).is_some_and(|w| w > start + 1.0) && !out.contains(&name) {
             out.push(name);
         }
     }
     out.sort();
     out
+}
+
+/// The name of an openvpn3 service by its `argv[0]`, which is whatever the
+/// process says it is: only plain names are believed.
+fn service_name(argv0: &str) -> Option<String> {
+    let name = argv0.rsplit('/').next()?;
+    (argv0.starts_with('/')
+        && name.starts_with("openvpn3-service-")
+        && name.len() <= 64
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    .then(|| name.to_string())
+}
+
+/// The process is the system's (root's, or a service account's) and not some
+/// user's that only goes by the name.
+fn system_process(proc_dir: &Path) -> bool {
+    std::fs::read_to_string(proc_dir.join("status"))
+        .ok()
+        .and_then(|s| real_uid(&s))
+        .is_some_and(|uid| uid < 1000)
+}
+
+/// The real user id in `/proc/<pid>/status`.
+fn real_uid(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// When a file came to be where it is, in Unix seconds: a package keeps the
+/// time it was built as the time it was written, so the later of that and
+/// the time the file itself last changed.
+fn written(file: &Path) -> Option<f64> {
+    let m = std::fs::metadata(file).ok()?;
+    let modified = m
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let changed = m.ctime() as f64 + m.ctime_nsec() as f64 / 1e9;
+        Some(modified.unwrap_or_default().max(changed))
+    }
+    #[cfg(not(unix))]
+    modified
 }
 
 /// Clock ticks a second, as `/proc/<pid>/stat` counts them.
@@ -384,10 +537,10 @@ fn clock_ticks() -> f64 {
 /// Runs every check.
 pub fn examine(cfg: &crate::config::DoctorConfig, now: f64) -> Doctor {
     let bins = binaries(&cfg.binaries);
-    let dirs = lib_dirs(Path::new("/"));
+    let mut linker = Linker::new(lib_dirs(Path::new("/")));
     let mut missing = vec![];
     for b in &bins {
-        for lib in missing_for(b, &dirs) {
+        for lib in linker.missing_for(b) {
             missing.push((b.display().to_string(), lib));
         }
     }
@@ -428,8 +581,8 @@ mod tests {
             "{needed:?}"
         );
         // Everything it needs is found, or it would not be running.
-        let dirs = lib_dirs(Path::new("/"));
-        assert!(missing_for(&exe, &dirs).is_empty());
+        let mut linker = Linker::new(lib_dirs(Path::new("/")));
+        assert!(linker.missing_for(&exe).is_empty());
         assert!(elf_needs(b"#!/bin/sh\necho hi\n").is_none());
     }
 
@@ -439,8 +592,59 @@ mod tests {
     fn a_missing_library_is_found_missing() {
         let exe = std::env::current_exe().unwrap();
         // No directory to look in: every library is "missing".
-        let none = missing_for(&exe, &[]);
+        let none = Linker::default().missing_for(&exe);
         assert!(none.iter().any(|n| n.starts_with("libc.so")));
+    }
+
+    // The test binary is an ELF file linked against glibc only on Linux.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_library_for_another_machine_is_missing() {
+        let exe = std::env::current_exe().unwrap();
+        let dir = std::env::temp_dir().join(format!("tablet-elf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let libc = elf_needs(&std::fs::read(&exe).unwrap())
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|n| n.starts_with("libc.so"))
+            .unwrap();
+        let missing = |content: &[u8]| {
+            std::fs::write(dir.join(&libc), content).unwrap();
+            Linker::new(vec![dir.clone()])
+                .missing_for(&exe)
+                .contains(&libc)
+        };
+        assert!(missing(b"GROUP ( /usr/lib/libc.so.6 )"), "not a library");
+        // The test binary itself stands in for a library.
+        let mut elf = std::fs::read(&exe).unwrap();
+        assert!(!missing(&elf));
+        elf[18] ^= 0xff;
+        assert!(missing(&elf), "another machine's");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_plain_service_names_are_believed() {
+        assert_eq!(
+            service_name("/usr/lib/openvpn3-linux/openvpn3-service-sessionmgr").as_deref(),
+            Some("openvpn3-service-sessionmgr")
+        );
+        for bad in [
+            "openvpn3-service-log",
+            "/tmp/openvpn3-service-\x1b]52;c;x\x07",
+            "/tmp/openvpn3-service-a\nfail libraries: FORGED",
+            "/usr/bin/openvpn3",
+        ] {
+            assert_eq!(service_name(bad), None, "{bad}");
+        }
+        assert!(written(&std::env::current_exe().unwrap()).is_some_and(|t| t > 0.0));
+        assert_eq!(
+            real_uid("Name:\tx\nUid:\t974\t974\t974\t974\nGid:\t1\n"),
+            Some(974)
+        );
+        assert_eq!(real_uid("Name:\tx\n"), None);
     }
 
     #[test]
@@ -459,7 +663,16 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.join("etc/ld.so.conf.d/skip.txt"), "/opt/three\n").unwrap();
+        // Relative, as Fedora has it.
+        std::fs::write(
+            root.join("etc/ld.so.conf.d/b.conf"),
+            "include more/*.list\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("etc/ld.so.conf.d/more")).unwrap();
+        std::fs::write(root.join("etc/ld.so.conf.d/more/x.list"), "/opt/four\n").unwrap();
         let dirs = lib_dirs(&root);
+        assert!(dirs.contains(&root.join("opt/four")));
         assert!(dirs.contains(&root.join("opt/one")));
         assert!(dirs.contains(&root.join("opt/two")));
         assert!(!dirs.contains(&root.join("opt/three")));
