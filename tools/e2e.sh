@@ -168,6 +168,17 @@ expect "and is still the one" '[[ $(path) == "$p" && $($fake list | wc -l) == 1 
 # A signal from somebody who is not openvpn3 changes nothing.
 gdbus emit --session --object-path "$p" --signal net.openvpn.v3.sessions.StatusChange \
   "uint32 3" "uint32 22" "'https://evil.example.com/phish'"
+# Nor one sent straight to the daemon, which no match rule filters.
+bus_call() { gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus --method "org.freedesktop.DBus.$1" "${@:2}"; }
+pid=$(cat "$TABLET_RUNTIME_DIR/daemon.lock")
+sent=0
+for name in $(bus_call ListNames | grep -o ":1\.[0-9]*"); do
+  [[ $(bus_call GetConnectionUnixProcessID "$name") == "(uint32 $pid,)" ]] || continue
+  gdbus emit --session --dest "$name" --object-path "$p" --signal net.openvpn.v3.sessions.StatusChange \
+    "uint32 3" "uint32 22" "'https://evil.example.com/phish'"
+  sent=$((sent + 1))
+done
+[[ $sent -gt 0 ]] || fail "found no connection of the daemon's on the bus"
 sleep 1
 expect "a forged signal is ignored" '[[ $(phase) == held && $(lamp) == held ]]'
 expect "and leaves nothing in the history" '! grep -q signin "$TABLET_STATE_DIR/history.jsonl"'
@@ -336,7 +347,7 @@ passed=$((passed + 1)); echo "ok   need of a profile that does not exist is not 
 expect "the bar line has a tooltip" 'tail -1 "$root/bar.out" | jq -e ".tooltip | length > 10"'
 
 # The bar's own lock: a second daemon leaves the first one be.
-set +e; "$tablet" daemon 2> /dev/null; code=$?; set -e
+set +e; timeout 10 "$tablet" daemon 2> /dev/null; code=$?; set -e
 [[ $code == 75 ]] || fail "a second daemon exited $code"
 passed=$((passed + 1)); echo "ok   a second daemon gives way"
 
