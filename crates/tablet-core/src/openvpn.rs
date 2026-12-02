@@ -442,12 +442,25 @@ impl Session {
         let mut s = self.clone();
         s.status.message = crate::text::redact(&s.status.message);
         if !addresses {
+            s = s.nameless();
             s.server.clear();
             if let Some((_, host, port)) = &mut s.transport {
                 host.clear();
                 *port = 0;
             }
         }
+        s
+    }
+
+    /// With the server's name and any address taken out of its message, for
+    /// what is kept (a reason, the history) and may be read by others.
+    pub fn nameless(&self) -> Session {
+        let mut s = self.clone();
+        let host = self.transport.as_ref().map(|t| t.1.as_str());
+        s.status.message = crate::text::hide_servers(
+            &self.status.message,
+            &[&self.server, host.unwrap_or_default()],
+        );
         s
     }
 
@@ -487,6 +500,17 @@ impl Scan {
             sessions,
         }
     }
+}
+
+/// The servers an `.ovpn` profile names in its `remote` lines.
+pub fn remotes(ovpn: &str) -> Vec<String> {
+    ovpn.lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            (w.next()? == "remote").then(|| w.next())?
+        })
+        .map(|h| h.trim_matches(['"', '\'']).to_string())
+        .collect()
 }
 
 /// `statistics`, `a{sx}`.
@@ -613,6 +637,20 @@ mod tests {
         for hidden in ["SECRET", "vpn.example.com", "198.51.100.7", "1194"] {
             assert!(!json.contains(hidden), "{json}");
         }
+        // Nor in what openvpn3 says about it.
+        let s = Session {
+            server: "vpn.example.com".into(),
+            status: Status {
+                major: 2,
+                minor: minor::CONN_FAILED,
+                message: "Cannot resolve vpn.example.com:1194 (198.51.100.7)".into(),
+            },
+            ..Default::default()
+        };
+        for shown in [s.shown(false), s.nameless()] {
+            assert_eq!(shown.status.message, "Cannot resolve <server> <server>");
+        }
+        assert!(s.shown(true).status.message.contains("vpn.example.com"));
         let failed = Status {
             major: 2,
             minor: minor::CONN_FAILED,
@@ -623,6 +661,12 @@ mod tests {
             "the connection failed: TLS handshake timeout"
         );
         assert_eq!(failed.url(), None);
+    }
+
+    #[test]
+    fn the_servers_of_a_profile() {
+        let ovpn = "client\n# remote old.example.com\nremote vpn.example.com 1194 udp\n  remote \"198.51.100.7\"\nremote-cert-tls server\nremote\n";
+        assert_eq!(remotes(ovpn), vec!["vpn.example.com", "198.51.100.7"]);
     }
 
     #[test]

@@ -15,7 +15,13 @@ pub fn clean(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             c if c.is_control() => ' ',
-            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => ' ',
+            // Line and paragraph separators break a line as `\n` does.
+            '\u{2028}' | '\u{2029}' => ' ',
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => ' ',
             c => c,
         })
         .collect::<String>()
@@ -27,15 +33,17 @@ pub fn clean(s: &str) -> String {
 pub const HIDDEN: &str = "<sign-in page>";
 
 /// Replaces every URL, whatever its scheme, with [`HIDDEN`]: sign-in pages
-/// carry one-time tokens. Takes whole words, and words with a query even when
-/// they have no scheme, since it is the query that has the token.
+/// carry one-time tokens. Takes whole words, and words without a scheme that
+/// are a host with a path, or have a query or a fragment, since those have
+/// the token.
 pub fn redact(s: &str) -> String {
     s.split(' ')
         .map(|w| {
-            let query = w
-                .split_once('?')
-                .is_some_and(|(before, q)| before.contains('.') && q.contains('='));
-            if w.contains("://") || query {
+            let after = |c: char| {
+                w.split_once(c)
+                    .is_some_and(|(before, q)| before.contains('.') && q.contains('='))
+            };
+            if w.contains("://") || after('?') || after('#') || host_with_path(w) {
                 HIDDEN
             } else {
                 w
@@ -43,6 +51,83 @@ pub fn redact(s: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// `login.example.com/auth/x` or `198.51.100.7/auth`, and not a path, a
+/// version (`OpenSSL/3.0`) or a network (`10.8.0.0/24`).
+fn host_with_path(w: &str) -> bool {
+    let w = w.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+    let Some((host, path)) = w.split_once('/') else {
+        return false;
+    };
+    let host = host.split(':').next().unwrap_or(host);
+    let last = host.rsplit('.').next().unwrap_or_default();
+    let named = host.contains('.')
+        && !host.starts_with('.')
+        && last.len() >= 2
+        && last.chars().all(|c| c.is_ascii_alphabetic());
+    let numbered =
+        host.parse::<std::net::Ipv4Addr>().is_ok() && path.chars().any(|c| c.is_ascii_alphabetic());
+    (named && !path.is_empty()) || numbered
+}
+
+/// What stands in for the server's name or address.
+pub const SERVER: &str = "<server>";
+
+/// Replaces every word that has one of `names` or an IP address in it with
+/// [`SERVER`].
+pub fn hide_servers(s: &str, names: &[&str]) -> String {
+    let names: Vec<String> = names
+        .iter()
+        .map(|n| n.trim().to_ascii_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect();
+    s.split(' ')
+        .map(|w| {
+            let lower = w.to_ascii_lowercase();
+            let bare = lower
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .split(':')
+                .next()
+                .unwrap_or_default();
+            // A server called `vpn` is no reason to hide `openvpn3`.
+            let named = |n: &String| {
+                if n.contains(['.', ':']) {
+                    lower.contains(n.as_str())
+                } else {
+                    bare == n
+                }
+            };
+            if names.iter().any(named) || has_address(w) {
+                SERVER
+            } else {
+                w
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn has_address(w: &str) -> bool {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    w.split(|c: char| !(c.is_ascii_hexdigit() || matches!(c, '.' | ':')))
+        .map(|t| t.trim_matches(|c| matches!(c, '.' | ':')).to_string())
+        .any(|t| {
+            let host = t.split(':').next().unwrap_or(&t);
+            host.parse::<Ipv4Addr>().is_ok() || (t.contains(':') && t.parse::<Ipv6Addr>().is_ok())
+        })
+        // `::1` loses its colons above.
+        || w.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '.'))
+            .parse::<Ipv6Addr>()
+            .is_ok()
+}
+
+/// At most `max` characters of `s`, with an ellipsis for the rest.
+pub fn clip(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        None => s.to_string(),
+        Some((at, _)) => format!("{}\u{2026}", s[..at].trim_end()),
+    }
 }
 
 /// Redacts a program's output a line at a time, following a URL that a line
@@ -232,6 +317,8 @@ mod tests {
         assert_eq!(clean("a\x1b]0;PWNED\x07b"), "a ]0;PWNED b");
         assert_eq!(clean("held\nwork: held 3h"), "held work: held 3h");
         assert_eq!(clean("a\u{202e}b"), "a b");
+        assert_eq!(clean("a\u{2028}lab: held 3h"), "a lab: held 3h");
+        assert_eq!(clean("a\u{2029}b\u{061c}c"), "a b c");
         assert_eq!(clean("pr\u{e9}cis"), "pr\u{e9}cis");
     }
 
@@ -243,13 +330,21 @@ mod tests {
             "openvpn://import/SECRET",
             "login.example.com/auth?state=SECRET",
             "go to (Http://login.example.com/SECRET)",
+            "go to login.example.com/auth/SECRET",
+            "login.example.com:8443/SECRET",
+            "login.example.com/a#id_token=SECRET",
+            "198.51.100.7/auth/SECRET",
         ] {
             let r = redact(s);
             assert!(!r.contains("SECRET"), "{r}");
             assert!(r.contains(HIDDEN), "{r}");
         }
-        let plain = "Session path: /net/openvpn/v3/sessions/abc (is it up?)";
-        assert_eq!(redact(plain), plain);
+        for plain in [
+            "Session path: /net/openvpn/v3/sessions/abc (is it up?)",
+            "OpenSSL/3.0 and 10.8.0.0/24 in ~/vpn/work.ovpn or ./work.ovpn",
+        ] {
+            assert_eq!(redact(plain), plain);
+        }
         // Wrapped in the middle of the token.
         let mut r = Redactor::default();
         let all: String = [
@@ -265,6 +360,26 @@ mod tests {
             !all.contains("SECRET") && all.contains("Session started."),
             "{all}"
         );
+    }
+
+    #[test]
+    fn servers_never_show() {
+        let s = hide_servers(
+            "Cannot resolve VPN.example.com:1194 (198.51.100.7), [2001:db8::7]:1194 or addr=198.51.100.8:443 at 12:30",
+            &["vpn.example.com", ""],
+        );
+        assert_eq!(
+            s,
+            "Cannot resolve <server> <server> <server> or <server> at 12:30"
+        );
+        assert_eq!(hide_servers("via ::1", &[]), "via <server>");
+        assert_eq!(
+            hide_servers("openvpn3 cannot reach vpn:1194", &["vpn"]),
+            "openvpn3 cannot reach <server>"
+        );
+        assert_eq!(hide_servers("nothing here 1.2", &[]), "nothing here 1.2");
+        assert_eq!(clip("h\u{e9}llo", 2), "h\u{e9}\u{2026}");
+        assert_eq!(clip("abc", 3), "abc");
     }
 
     #[test]
