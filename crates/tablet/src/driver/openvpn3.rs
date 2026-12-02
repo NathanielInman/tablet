@@ -22,26 +22,34 @@ use zbus::message::Type as MsgType;
 use zbus::{Connection, MatchRule};
 
 pub struct Openvpn3 {
+    /// For calls.
     conn: Connection,
+    /// For signals. Not the same: anyone may fill a signal queue, and a full
+    /// one holds up every reply behind it.
+    signals: Connection,
 }
 
 /// Who may speak for openvpn3: the connection that owns its name. The
 /// system bus lets any local user send any signal, to everyone or straight
 /// to this connection, so a match rule alone proves nothing.
-#[derive(Clone, Default)]
-struct Owner(Arc<Mutex<Option<String>>>);
+#[derive(Clone)]
+struct Owner {
+    known: Arc<Mutex<Option<String>>>,
+    /// Where to ask the bus, which is never where the signals come in.
+    calls: Connection,
+}
 
 impl Owner {
     /// The message came from openvpn3's session manager.
-    fn sent(&self, conn: &Connection, msg: &zbus::Message) -> bool {
+    fn sent(&self, msg: &zbus::Message) -> bool {
         let header = msg.header();
         let Some(sender) = header.sender().map(|s| s.as_str()) else {
             return false;
         };
-        let mut known = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
         if known.as_deref() != Some(sender) {
             // A new session manager, or somebody else.
-            *known = dbus::owner(conn, BUS).ok().flatten();
+            *known = dbus::owner(&self.calls, BUS).ok().flatten();
         }
         known.as_deref() == Some(sender)
     }
@@ -51,6 +59,7 @@ impl Openvpn3 {
     pub fn connect() -> Result<Openvpn3> {
         Ok(Openvpn3 {
             conn: dbus::connect()?,
+            signals: dbus::connect()?,
         })
     }
 }
@@ -68,8 +77,11 @@ fn watch_manager(conn: &Connection, owner: &Owner, sink: &Sink) -> Result<()> {
         .sender(BUS)
         .path(MANAGER_PATH.to_string())
         .build()?;
-    for msg in dbus::signals(conn, r, 64)? {
-        if msg.is_ok_and(|m| owner.sent(conn, &m)) {
+    let signals = dbus::signals(conn, r, 64)?;
+    // What changed before this could hear of it.
+    sink(Signal::Rescan);
+    for msg in signals {
+        if msg.is_ok_and(|m| owner.sent(&m)) {
             sink(Signal::Rescan);
         }
     }
@@ -82,9 +94,11 @@ fn watch_status(conn: &Connection, owner: &Owner, sink: &Sink) -> Result<()> {
         .sender(BUS)
         .path_namespace(MANAGER_PATH.to_string())
         .build()?;
-    for msg in dbus::signals(conn, r, 256)? {
+    let signals = dbus::signals(conn, r, 256)?;
+    sink(Signal::Rescan);
+    for msg in signals {
         let Ok(msg) = msg else { continue };
-        if !owner.sent(conn, &msg) {
+        if !owner.sent(&msg) {
             continue;
         }
         let header = msg.header();
@@ -116,12 +130,14 @@ fn watch_props(conn: &Connection, owner: &Owner, sink: &Sink) -> Result<()> {
         .sender(BUS)
         .path_namespace(MANAGER_PATH.to_string())
         .build()?;
-    for msg in dbus::signals(conn, r, 256)? {
+    let signals = dbus::signals(conn, r, 256)?;
+    sink(Signal::Rescan);
+    for msg in signals {
         let Ok(msg) = msg else { continue };
         let header = msg.header();
         let member = header.member().map(|m| m.to_string()).unwrap_or_default();
         if !matches!(member.as_str(), "PropertiesChanged" | "AttentionRequired")
-            || !owner.sent(conn, &msg)
+            || !owner.sent(&msg)
         {
             continue;
         }
@@ -142,7 +158,9 @@ fn watch_names(conn: &Connection, _: &Owner, sink: &Sink) -> Result<()> {
         .sender("org.freedesktop.DBus")
         .path("/org/freedesktop/DBus")
         .build()?;
-    for msg in dbus::signals(conn, r, 64)? {
+    let signals = dbus::signals(conn, r, 64)?;
+    sink(Signal::Rescan);
+    for msg in signals {
         let Ok(msg) = msg else { continue };
         // Only the bus itself can send as org.freedesktop.DBus.
         if msg.header().sender().map(|s| s.as_str()) != Some("org.freedesktop.DBus") {
@@ -174,7 +192,7 @@ fn keep(conn: &Connection, owner: &Owner, sink: &Sink, name: &'static str, f: Wa
             if let Err(e) = f(&conn, &owner, &sink) {
                 log!("tablet: {name} watcher: {e:#}");
             }
-            if !dbus::bus_alive(&conn) {
+            if !dbus::bus_alive(&conn) || !dbus::bus_alive(&owner.calls) {
                 log!("tablet: the system bus is gone");
                 sink(Signal::Gone);
             }
@@ -193,11 +211,15 @@ impl Driver for Openvpn3 {
     }
 
     fn watch(&self, sink: Sink) {
-        let owner = Owner::default();
-        keep(&self.conn, &owner, &sink, "session manager", watch_manager);
-        keep(&self.conn, &owner, &sink, "status", watch_status);
-        keep(&self.conn, &owner, &sink, "properties", watch_props);
-        keep(&self.conn, &owner, &sink, "names", watch_names);
+        let owner = Owner {
+            known: Arc::default(),
+            calls: self.conn.clone(),
+        };
+        let conn = &self.signals;
+        keep(conn, &owner, &sink, "session manager", watch_manager);
+        keep(conn, &owner, &sink, "status", watch_status);
+        keep(conn, &owner, &sink, "properties", watch_props);
+        keep(conn, &owner, &sink, "names", watch_names);
     }
 
     /// `openvpn3 session-start --config <ovpn>`; openvpn3 opens the web
