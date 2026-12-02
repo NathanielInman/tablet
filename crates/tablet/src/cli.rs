@@ -38,6 +38,7 @@ Usage:
   tablet doctor [--repair]          check openvpn3, the config and the bar
   tablet toggle [--center]          open or close the drawer from the clicked icon
   tablet show [--center] | hide     open or close the drawer
+  tablet help [command]             this, or one command's part of it
   tablet bar                        the waybar module (prints JSON lines)
   tablet daemon                     run the daemon in the foreground
   tablet restart                    restart the daemon and the drawer
@@ -46,63 +47,227 @@ Usage:
 Config: ~/.config/tablet/config.toml
 ";
 
-fn flag(args: &[String], name: &str) -> bool {
-    args.iter().any(|a| a == name)
+/// The exit status of a command line that makes no sense (nothing ran).
+pub const USAGE: i32 = 2;
+
+/// What a command takes.
+struct Spec {
+    /// The command and its other spellings.
+    names: &'static [&'static str],
+    /// How many arguments that are not flags it takes at most.
+    takes: usize,
+    /// Flags without a value.
+    flags: &'static [&'static str],
+    /// Flags with one.
+    valued: &'static [&'static str],
 }
 
-/// The first argument that is not a flag.
-fn positional(args: &[String]) -> Option<String> {
-    args.iter().find(|a| !a.starts_with('-')).cloned()
+const fn spec(names: &'static [&'static str], takes: usize) -> Spec {
+    Spec {
+        names,
+        takes,
+        flags: &[],
+        valued: &[],
+    }
+}
+
+const fn with_flags(mut s: Spec, flags: &'static [&'static str]) -> Spec {
+    s.flags = flags;
+    s
+}
+
+const fn with_valued(mut s: Spec, valued: &'static [&'static str]) -> Spec {
+    s.valued = valued;
+    s
+}
+
+/// Every command but `need`, whose arguments end at `--` ([`parse_need`]).
+const SPECS: &[Spec] = &[
+    spec(&["daemon"], 0),
+    spec(&["restart"], 0),
+    spec(&["bar"], 0),
+    with_flags(spec(&["toggle"], 0), &["--center"]),
+    with_flags(spec(&["show"], 0), &["--center"]),
+    spec(&["hide"], 0),
+    spec(&["connect", "up"], 1),
+    with_flags(spec(&["disconnect", "down"], 1), &["--all"]),
+    spec(&["reconnect"], 1),
+    spec(&["flip"], 0),
+    spec(&["ack", "dismiss"], 1),
+    spec(&["signin", "sign-in"], 1),
+    spec(&["check"], 1),
+    spec(&["why"], 1),
+    with_flags(spec(&["status"], 0), &["--json"]),
+    with_valued(spec(&["history"], 0), &["--count", "-n"]),
+    with_flags(spec(&["doctor"], 0), &["--repair"]),
+];
+
+/// A command line, checked against its [`Spec`].
+#[derive(Debug, Default, PartialEq)]
+struct Args {
+    positional: Option<String>,
+    flags: Vec<String>,
+    values: Vec<(String, String)>,
+    /// `--help` somewhere: say what the command does instead of doing it.
+    help: bool,
+}
+
+impl Args {
+    fn flag(&self, name: &str) -> bool {
+        self.flags.iter().any(|f| f == name)
+    }
+
+    fn value(&self, name: &str) -> Option<&str> {
+        self.values
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Reads a command's arguments. Anything it does not know is an error, so a
+/// typo never runs the command as if the rest had not been there.
+fn parse(spec: &Spec, args: &[String]) -> Result<Args, String> {
+    let mut out = Args::default();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        out.help = true;
+        return Ok(out);
+    }
+    let mut positional = vec![];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let (name, inline) = match a.split_once('=') {
+            Some((n, v)) if n.starts_with("--") => (n, Some(v.to_string())),
+            _ => (a.as_str(), None),
+        };
+        if spec.flags.contains(&name) && inline.is_none() {
+            out.flags.push(name.to_string());
+        } else if spec.valued.contains(&name) {
+            let v = inline
+                .or_else(|| it.next().cloned())
+                .ok_or_else(|| format!("{name} needs a value"))?;
+            out.values.push((name.to_string(), v));
+        } else if a.starts_with('-') {
+            return Err(format!("unknown option `{a}`"));
+        } else {
+            positional.push(a.clone());
+        }
+    }
+    if positional.len() > spec.takes {
+        return Err(format!("unexpected argument `{}`", positional[spec.takes]));
+    }
+    out.positional = positional.into_iter().next();
+    Ok(out)
+}
+
+/// The part of the usage about one command.
+fn help_for(command: &str) -> String {
+    let mut out = String::new();
+    let mut on = false;
+    for line in HELP.lines() {
+        if let Some(rest) = line.strip_prefix("  tablet ") {
+            on = rest
+                .split("  ")
+                .next()
+                .unwrap_or_default()
+                .split([' ', '|'])
+                .any(|w| w == command);
+        } else if !line.starts_with("   ") {
+            on = false;
+        }
+        if on {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn misused(command: &str, why: &str) -> i32 {
+    eprintln!("tablet {command}: {why}");
+    eprint!("{}", help_for(command));
+    USAGE
 }
 
 pub fn run(args: &[String]) -> Result<i32> {
     let rest = args.get(1..).unwrap_or(&[]);
-    match args.first().map(String::as_str) {
-        None | Some("help" | "-h" | "--help") => {
-            print!("{HELP}");
-            Ok(0)
+    let Some(command) = args.first().map(String::as_str) else {
+        print!("{HELP}");
+        return Ok(0);
+    };
+    match command {
+        "help" | "-h" | "--help" => {
+            match rest.first() {
+                Some(c) if !help_for(c).is_empty() => print!("{}", help_for(c)),
+                _ => print!("{HELP}"),
+            }
+            return Ok(0);
         }
-        Some("-V" | "--version" | "version") => {
+        "-V" | "--version" | "version" => {
             println!("tablet {}", env!("CARGO_PKG_VERSION"));
-            Ok(0)
+            return Ok(0);
         }
-        Some("daemon") => crate::daemon::run(),
-        Some("restart") => restart(),
-        Some("bar") => bar(),
-        Some(cmd @ ("toggle" | "show")) => open(cmd == "toggle", rest),
-        Some("hide") => {
+        "need" => return need(rest),
+        _ => {}
+    }
+    let Some(spec) = SPECS.iter().find(|s| s.names.contains(&command)) else {
+        eprintln!("tablet: unknown command `{command}` (try `tablet --help`)");
+        return Ok(USAGE);
+    };
+    let name = spec.names[0];
+    let a = match parse(spec, rest) {
+        Ok(a) if a.help => {
+            print!("{}", help_for(name));
+            return Ok(0);
+        }
+        Ok(a) => a,
+        Err(e) => return Ok(misused(name, &e)),
+    };
+    let profile = a.positional.clone();
+    match name {
+        "daemon" => crate::daemon::run(),
+        "restart" => restart(),
+        "bar" => bar(),
+        "toggle" | "show" => open(name == "toggle", &a),
+        "hide" => {
             if tablet_core::transport::daemon_alive() {
                 send(&Request::Hide)?;
             }
             Ok(0)
         }
-        Some("connect" | "up") => command(Request::Connect {
-            profile: positional(rest),
-        }),
-        Some("disconnect" | "down") => command(Request::Disconnect {
-            profile: if flag(rest, "--all") {
+        "connect" => self::command(Request::Connect { profile }),
+        "disconnect" if a.flag("--all") && profile.is_some() => {
+            Ok(misused(name, "name a profile or say --all, not both"))
+        }
+        "disconnect" => self::command(Request::Disconnect {
+            profile: if a.flag("--all") {
                 None
             } else {
-                Some(positional(rest).map_or_else(default_name, Ok)?)
+                Some(profile.map_or_else(default_name, Ok)?)
             },
         }),
-        Some("reconnect") => command(Request::Reconnect {
-            profile: positional(rest),
-        }),
-        Some("flip") => command(Request::Flip),
-        Some("ack" | "dismiss") => command(Request::Ack {
-            profile: positional(rest),
-        }),
-        Some("signin" | "sign-in") => command(Request::OpenSignIn {
-            profile: positional(rest),
-        }),
-        Some("check") => check(positional(rest)),
-        Some("why") => why(rest),
-        Some("need") => need(rest),
-        Some("status") => status(flag(rest, "--json")),
-        Some("history") => history(rest),
-        Some("doctor") => doctor(flag(rest, "--repair")),
-        Some(other) => Err(anyhow!("unknown command `{other}` (try `tablet --help`)")),
+        "reconnect" => self::command(Request::Reconnect { profile }),
+        "flip" => self::command(Request::Flip),
+        "ack" => self::command(Request::Ack { profile }),
+        "signin" => self::command(Request::OpenSignIn { profile }),
+        "check" => check(profile),
+        "why" => match profile {
+            Some(target) => why(&target),
+            None => Ok(misused(name, "which host?")),
+        },
+        "status" => status(a.flag("--json")),
+        "history" => {
+            let count = match a.value("--count").or_else(|| a.value("-n")) {
+                None => 20,
+                Some(n) => match n.parse() {
+                    Ok(n) => n,
+                    Err(_) => return Ok(misused(name, &format!("`{n}` is not a number"))),
+                },
+            };
+            history(count)
+        }
+        "doctor" => doctor(a.flag("--repair")),
+        other => Err(anyhow!("`{other}` is not wired up")),
     }
 }
 
@@ -215,13 +380,13 @@ fn start_daemon() -> Result<()> {
     Err(anyhow!("the daemon did not start; see {}", log.display()))
 }
 
-fn open(toggle: bool, args: &[String]) -> Result<i32> {
+fn open(toggle: bool, args: &Args) -> Result<i32> {
     let (cfg, _) = Config::load();
     // Ask the compositor first: the cursor is still on the icon.
     let hint = tablet_core::waybar::load_layout()
         .unwrap_or_default()
         .hint();
-    let anchor = bar_anchor::anchor(&cfg.bar.namespace, hint, flag(args, "--center"));
+    let anchor = bar_anchor::anchor(&cfg.bar.namespace, hint, args.flag("--center"));
     ensure_daemon()?;
     send(&if toggle {
         Request::Toggle { anchor }
@@ -529,13 +694,10 @@ fn check(profile: Option<String>) -> Result<i32> {
     Ok(if bad { VPN_DOWN } else { 0 })
 }
 
-fn why(args: &[String]) -> Result<i32> {
-    let Some(target) = positional(args) else {
-        return Err(anyhow!("usage: tablet why <host|url>"));
-    };
+fn why(target: &str) -> Result<i32> {
     let (cfg, _) = Config::load();
-    let host = route::host_of(&target);
-    match route::why(&cfg, &target) {
+    let host = route::host_of(target);
+    match route::why(&cfg, target) {
         Route::Unknown => {
             println!(
                 "{host} is not under any profile's zones, so Tablet has nothing to say about it."
@@ -641,9 +803,7 @@ struct NeedArgs {
 }
 
 fn parse_need(args: &[String]) -> Result<NeedArgs> {
-    let usage = || {
-        anyhow!("usage: tablet need [profile] [--reason <text>] [--timeout <secs>] -- <command>...")
-    };
+    let usage = || anyhow!("what to run goes after `--`");
     let split = args.iter().position(|a| a == "--").ok_or_else(usage)?;
     let (opts, command) = (&args[..split], &args[split + 1..]);
     if command.is_empty() {
@@ -674,7 +834,19 @@ fn parse_need(args: &[String]) -> Result<NeedArgs> {
 }
 
 fn need(args: &[String]) -> Result<i32> {
-    let n = parse_need(args)?;
+    // `--help` after `--` is the command's own.
+    if args
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--help" || a == "-h")
+    {
+        print!("{}", help_for("need"));
+        return Ok(0);
+    }
+    let n = match parse_need(args) {
+        Ok(n) => n,
+        Err(e) => return Ok(misused("need", &format!("{e:#}"))),
+    };
     let profile = match n.profile.clone() {
         Some(p) => p,
         None => default_name()?,
@@ -710,13 +882,7 @@ fn need(args: &[String]) -> Result<i32> {
     Err(anyhow!("cannot run {}: {err}", n.command[0]))
 }
 
-fn history(args: &[String]) -> Result<i32> {
-    let count: usize = args
-        .iter()
-        .position(|a| a == "--count" || a == "-n")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(20);
+fn history(count: usize) -> Result<i32> {
     let text = std::fs::read_to_string(paths::history_file()).unwrap_or_default();
     let entries: Vec<tablet_core::model::Entry> = text
         .lines()
@@ -1030,16 +1196,23 @@ mod tests {
                 }
                 synopsis.replace_range(a..=b, "");
             }
-            for w in synopsis.split([' ', '[', ']', '|']) {
-                let w = w.trim().trim_end_matches("...");
-                if !w.is_empty()
-                    && w != "--"
-                    && w.trim_start_matches('-')
-                        .chars()
-                        .all(|c| c.is_ascii_lowercase() || c == '-')
-                {
-                    words.push(w.to_string());
+            // A bare word in brackets stands for a value (`[profile]`).
+            let mut inside = false;
+            let mut word = String::new();
+            for c in synopsis.chars().chain([' ']) {
+                if c.is_ascii_lowercase() || c == '-' {
+                    word.push(c);
+                    continue;
                 }
+                let w = std::mem::take(&mut word);
+                if !w.is_empty() && w != "--" && (!inside || w.starts_with('-')) {
+                    words.push(w);
+                }
+                inside = match c {
+                    '[' => true,
+                    ']' => false,
+                    _ => inside,
+                };
             }
         }
         words
@@ -1065,12 +1238,76 @@ mod tests {
             ),
             ("tablet.1", include_str!("../../../packaging/man/tablet.1")),
         ] {
-            let text = text.replace("\\-", "-");
+            let mut text = text.replace("\\-", "-");
+            for font in ["\\fB", "\\fI", "\\fP", "\\fR"] {
+                text = text.replace(font, " ");
+            }
+            // fish writes `-l all` for `--all`.
+            let has = |w: &str| match w.strip_prefix("--") {
+                Some(long) if file == "tablet.fish" => text.contains(&format!("-l {long} ")),
+                Some(_) => text
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                    .any(|x| x == w),
+                None => text
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                    .any(|x| x == w),
+            };
             for w in &words {
-                let bare = w.trim_start_matches('-');
-                assert!(text.contains(bare), "{file} does not mention `{w}`");
+                assert!(has(w), "{file} does not mention `{w}`");
             }
         }
+    }
+
+    fn parsed(command: &str, args: &[&str]) -> Result<Args, String> {
+        parse(
+            SPECS.iter().find(|x| x.names.contains(&command)).unwrap(),
+            &s(args),
+        )
+    }
+
+    #[test]
+    fn help_and_mistakes_never_run_a_command() {
+        for c in ["connect", "disconnect", "reconnect", "restart", "ack"] {
+            assert!(parsed(c, &["--help"]).unwrap().help, "{c}");
+            assert!(parsed(c, &["work", "-h"]).unwrap().help, "{c}");
+            assert!(parsed(c, &["--version"]).is_err(), "{c}");
+        }
+        assert!(parsed("disconnect", &["--al"]).is_err());
+        assert!(parsed("connect", &["work", "lab"]).is_err());
+        assert!(parsed("status", &["--jsn"]).is_err());
+        assert!(parsed("status", &["work"]).is_err());
+        assert!(parsed("history", &["--count"]).is_err());
+        assert!(run(&s(&["bogus"])).is_ok_and(|c| c == USAGE));
+        assert!(run(&s(&["history", "--count", "abc"])).is_ok_and(|c| c == USAGE));
+        assert!(run(&s(&["disconnect", "--all", "work"])).is_ok_and(|c| c == USAGE));
+        assert!(run(&s(&["need", "work"])).is_ok_and(|c| c == USAGE));
+    }
+
+    #[test]
+    fn command_arguments() {
+        let a = parsed("disconnect", &["--all"]).unwrap();
+        assert!(a.flag("--all") && a.positional.is_none());
+        let a = parsed("connect", &["work"]).unwrap();
+        assert_eq!(a.positional.as_deref(), Some("work"));
+        let a = parsed("history", &["--count=5"]).unwrap();
+        assert_eq!(a.value("--count"), Some("5"));
+        let a = parsed("history", &["-n", "5"]).unwrap();
+        assert_eq!(a.value("-n"), Some("5"));
+    }
+
+    #[test]
+    fn every_command_has_help_and_a_spec() {
+        for s in SPECS {
+            assert!(
+                help_for(s.names[0]).contains(s.names[0]),
+                "{} is not in the usage",
+                s.names[0]
+            );
+        }
+        assert!(help_for("disconnect").contains("--all"));
+        assert!(!help_for("connect").contains("--all"));
+        assert!(help_for("need").contains("exit 75"));
+        assert!(help_for("nothing").is_empty());
     }
 
     #[test]

@@ -112,6 +112,10 @@ Exits 75 when another daemon is already running.
 .B restart
 Restart the daemon; the drawer starts on the next click.
 .TP
+.BR help " [" \fIcommand\fP ]
+The usage, or one command's part of it, as with
+.IR command " " \-\-help .
+.TP
 .BR \-\-version
 Print the version.
 .SH WAYBAR
@@ -155,7 +159,8 @@ Move the config, the state and the socket, to run a second copy.
 .B DBUS_SYSTEM_BUS_ADDRESS
 The bus openvpn3 is on.
 .SH EXIT STATUS
-0 on success, 1 on an error, 75 when the VPN is the problem
+0 on success, 1 on an error, 2 for a command line that makes no sense
+(nothing ran), 75 when the VPN is the problem
 .RB ( check ", " why ", " need )
 or when a daemon is already running
 .RB ( daemon ).
