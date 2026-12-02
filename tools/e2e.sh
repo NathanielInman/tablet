@@ -177,6 +177,45 @@ expect "connected again" '[[ $(phase) == held ]]'
 run disconnect
 expect "disconnect turns it off, not dropped" '[[ $(phase) == off ]]'
 
+# Asking what a command does never does it.
+"$tablet" connect --help > /dev/null
+set +e; "$tablet" connect --bogus 2> /dev/null; code=$?; set -e
+[[ $code == 2 ]] || fail "an unknown option should exit 2, not $code"
+sleep 0.5
+expect "help and typos connect nothing" '[[ $(phase) == off && $($fake list | wc -l) == 0 ]]'
+
+# Cancelling a start cancels it: nothing comes up behind its back.
+mode slow; run connect
+expect "a slow start shows" '[[ $(phase) == starting ]]'
+run disconnect
+grep -q "cancelled connecting work" "$root/run.out" || fail "disconnect said: $(cat "$root/run.out")"
+sleep 4
+expect "a cancelled start leaves no session" '[[ $(phase) == off && $($fake list | wc -l) == 0 ]]'
+run connect; run disconnect; mode connect; run connect
+expect "cancel and connect again holds one session" '[[ $(phase) == held && $($fake list | wc -l) == 1 ]]'
+
+# Connect twice at once, reconnect twice at once: one session.
+"$tablet" reconnect > /dev/null & one=$!
+"$tablet" reconnect > /dev/null 2>&1 & two=$!
+wait $one || true; wait $two || true
+expect "two reconnects at once make one session" '[[ $(phase) == held && $($fake list | wc -l) == 1 ]]'
+
+# Dismissing a tunnel that works is refused, and a drop after it is red.
+set +e; "$tablet" ack work 2> "$root/ack.err"; code=$?; set -e
+[[ $code == 1 ]] || fail "ack of a held profile exited $code"
+
+# A reconnect that cannot work never ends the tunnel that does.
+p=$(path)
+mv "$root/work.ovpn" "$root/away.ovpn"
+set +e; "$tablet" reconnect 2> "$root/re.err"; code=$?; set -e
+[[ $code == 1 ]] || fail "reconnect without its file exited $code"
+expect "a reconnect without its file keeps the tunnel" '[[ $(phase) == held && $(path) == "$p" ]]'
+run disconnect
+set +e; "$tablet" connect 2> "$root/re.err"; code=$?; set -e
+expect "a connect without its file is failed and says so" '[[ $(phase) == failed ]] && "$tablet" status | grep -q "does not exist"'
+mv "$root/away.ovpn" "$root/work.ovpn"
+run ack
+
 # openvpn3 says connected without telling anyone: the watcher reads it.
 mode quiet; run connect
 expect "a quiet session is found by reading it" '[[ $(phase) == held ]]'

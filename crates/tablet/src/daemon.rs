@@ -49,8 +49,14 @@ struct State {
     due: HashMap<String, Instant>,
     /// Settled agent requests, waiting for their connection to pick them up.
     resolved: HashMap<u64, Result<(), String>>,
-    /// Profiles whose `session-start` is running.
-    starting: Vec<String>,
+    /// Each profile's running `session-start`.
+    children: HashMap<String, Running>,
+}
+
+/// A `session-start` under way.
+struct Running {
+    id: u64,
+    child: Arc<Mutex<std::process::Child>>,
 }
 
 pub struct Daemon {
@@ -67,6 +73,10 @@ impl Daemon {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn send_line(s: &mut Stream, line: &str) -> bool {
@@ -171,6 +181,13 @@ fn append_history(e: &Entry) {
 /// Tells the drawer to exit and exits: a restart, or an upgrade replaced
 /// this binary. Bars see their stream end and start the new daemon.
 fn retire(st: &mut State) -> ! {
+    // A start with no session yet would come up behind the next daemon's
+    // back. One that has a session goes on (its sign-in may be waiting).
+    for (profile, r) in st.children.drain() {
+        if st.m.starting(&profile, r.id) {
+            let _ = lock(&r.child).kill();
+        }
+    }
     let quit = event_line(&Event::Quit);
     for b in std::mem::take(&mut st.boards) {
         b.send(&quit);
@@ -182,7 +199,8 @@ fn retire(st: &mut State) -> ! {
 
 /// Recomputes the snapshot and pushes whatever changed.
 fn refresh(d: &Shared, st: &mut State) {
-    if paths::exe_replaced() {
+    // An upgrade waits for a start under way.
+    if st.children.is_empty() && paths::exe_replaced() {
         retire(st);
     }
     for e in st.m.refresh(now()) {
@@ -198,6 +216,15 @@ fn refresh(d: &Shared, st: &mut State) {
             Effect::Resolve(id, r) => {
                 st.resolved.insert(id, r);
                 d.cv.notify_all();
+            }
+            Effect::End(path) => {
+                let d = d.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = d.driver.disconnect(&path) {
+                        eprintln!("tablet: ending a cancelled session: {e:#}");
+                    }
+                    rescan(&d);
+                });
             }
         }
     }
@@ -371,7 +398,7 @@ fn watcher(d: Shared) {
             let st = d.lock();
             st.m.watching()
                 || st.m.snap.profiles.iter().any(|p| p.busy.is_some())
-                || !st.starting.is_empty()
+                || !st.children.is_empty()
         };
         if busy {
             rescan(&d);
@@ -529,46 +556,154 @@ pub(crate) fn words(cmd: &str) -> Vec<String> {
         .collect()
 }
 
-/// Starts the driver's command for a profile (`openvpn3 session-start
+/// The command that starts a profile's session.
+struct Launch {
+    command: std::process::Command,
+    ovpn: std::path::PathBuf,
+    timeout: Duration,
+}
+
+/// Everything that can be known to stand in the way of a connect, before
+/// anything is ended for it: openvpn3 is broken, or the profile's file is
+/// missing.
+fn preflight(d: &Shared, profile: &str) -> Result<Launch> {
+    // A broken openvpn3 gets a fresh look first: it may have been rebuilt.
+    if d.lock().m.doctor().broken() {
+        examine(d);
+        let st = d.lock();
+        if st.m.doctor().broken() {
+            return Err(anyhow!("{}; see `tablet doctor`", st.m.doctor().summary()));
+        }
+    }
+    let cfg = d.lock().m.cfg.clone();
+    let p = cfg
+        .profile(profile)
+        .ok_or_else(|| anyhow!("there is no profile `{profile}`"))?;
+    let ovpn = p.ovpn_path();
+    if !ovpn.exists() {
+        return Err(anyhow!("{} does not exist", paths::tilde(&ovpn)));
+    }
+    Ok(Launch {
+        command: d.driver.start_command(&cfg, &ovpn)?,
+        ovpn,
+        timeout: Duration::from_secs(cfg.openvpn3.start_timeout.max(10)),
+    })
+}
+
+/// Stops a `session-start`: asked first, then killed.
+fn stop_child(r: &Running) {
+    #[cfg(unix)]
+    {
+        let mut c = lock(&r.child);
+        if matches!(c.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        // SAFETY: a signal to a child that has not been waited for.
+        unsafe {
+            libc::kill(c.id() as libc::pid_t, libc::SIGINT);
+        }
+        drop(c);
+        for _ in 0..15 {
+            if matches!(lock(&r.child).try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let mut c = lock(&r.child);
+    let _ = c.kill();
+    let _ = c.wait();
+}
+
+/// Looks for what a cancelled start may still leave behind, until nothing
+/// can turn up any more.
+fn sweep(d: &Shared, profile: &str) {
+    while !d.lock().m.settled(profile, now()) {
+        rescan(d);
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    rescan(d);
+}
+
+/// Ends what the profile has (for a reconnect) and starts a new session.
+/// Nothing is ended before everything that could stop the new one has been
+/// looked at, and only one start per profile runs at a time.
+fn launch(d: &Shared, profile: &str, only_if_off: bool) -> Result<()> {
+    let launch = match preflight(d, profile) {
+        Ok(l) => l,
+        Err(e) => {
+            let mut st = d.lock();
+            st.m.cannot_start(profile, format!("{e:#}"));
+            refresh(d, &mut st);
+            return Err(e);
+        }
+    };
+    let (id, old, paths) = {
+        let mut st = d.lock();
+        let paths = st.m.paths_of(profile);
+        let id = match st.m.begin_start(profile, only_if_off, now()) {
+            Ok(id) => id,
+            Err(Phase::Held) => return Err(anyhow!("{profile} is already connected")),
+            Err(_) => return Err(anyhow!("{profile} is already connecting")),
+        };
+        let old = st.children.remove(profile);
+        refresh(d, &mut st);
+        (id, old, paths)
+    };
+    let failed = |e: String| {
+        let mut st = d.lock();
+        st.m.start_failed(profile, id, e.clone());
+        refresh(d, &mut st);
+        anyhow!(e)
+    };
+    if let Some(r) = old {
+        stop_child(&r);
+    }
+    sweep(d, profile);
+    for p in &paths {
+        if let Err(e) = d.driver.disconnect(p) {
+            rescan(d);
+            if d.lock().m.paths_of(profile).contains(p) {
+                return Err(failed(format!("{e:#}")));
+            }
+        }
+    }
+    // Let the old tunnel go, so the new one gets its routes.
+    for _ in 0..15 {
+        if !d
+            .lock()
+            .m
+            .paths_of(profile)
+            .iter()
+            .any(|p| paths.contains(p))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        rescan(d);
+    }
+    if !d.lock().m.starting(profile, id) {
+        return Err(anyhow!("connecting {profile} was cancelled"));
+    }
+    spawn_start(d, profile, id, launch).map_err(|e| failed(format!("{e:#}")))
+}
+
+/// Runs the driver's command for a profile (`openvpn3 session-start
 /// --config <ovpn>`) on a helper thread. openvpn3 opens the web sign-in
 /// page itself.
-fn start(d: &Shared, profile: &str) -> Result<()> {
-    let (mut c, ovpn, timeout) = {
-        let st = d.lock();
-        let p =
-            st.m.cfg
-                .profile(profile)
-                .ok_or_else(|| anyhow!("there is no profile `{profile}`"))?;
-        let ovpn = p.ovpn_path();
-        if !ovpn.exists() {
-            return Err(anyhow!("{} does not exist", paths::tilde(&ovpn)));
-        }
-        (
-            d.driver.start_command(&st.m.cfg, &ovpn)?,
-            ovpn,
-            Duration::from_secs(st.m.cfg.openvpn3.start_timeout.max(10)),
-        )
-    };
+fn spawn_start(d: &Shared, profile: &str, id: u64, launch: Launch) -> Result<()> {
+    let Launch {
+        command: mut c,
+        ovpn,
+        timeout,
+    } = launch;
     let program = c.get_program().to_string_lossy().into_owned();
     c.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    {
-        let mut st = d.lock();
-        st.m.connecting(profile, now());
-        st.starting.push(profile.to_string());
-        refresh(d, &mut st);
-    }
-    let mut child = match c.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let mut st = d.lock();
-            st.starting.retain(|p| p != profile);
-            st.m.start_failed(profile, format!("cannot run {program}: {e}"));
-            refresh(d, &mut st);
-            return Err(anyhow!("cannot run {program}: {e}"));
-        }
-    };
+    let mut child = c
+        .spawn()
+        .map_err(|e| anyhow!("cannot run {program}: {e}"))?;
     eprintln!(
         "tablet: {profile}: {program} session-start --config {}",
         ovpn.display()
@@ -603,10 +738,21 @@ fn start(d: &Shared, profile: &str) -> Result<()> {
                     .trim()
                     .to_string();
                 if !t.is_empty() {
-                    *last.lock().unwrap_or_else(|e| e.into_inner()) = t;
+                    *lock(&last) = t;
                 }
             }
         });
+    }
+    let child = Arc::new(Mutex::new(child));
+    {
+        let mut st = d.lock();
+        st.children.insert(
+            profile.to_string(),
+            Running {
+                id,
+                child: child.clone(),
+            },
+        );
     }
     let d2 = d.clone();
     let profile = profile.to_string();
@@ -619,11 +765,14 @@ fn start(d: &Shared, profile: &str) -> Result<()> {
             rescan(&d3);
         });
         let status = loop {
-            match child.try_wait() {
+            let polled = lock(&child).try_wait();
+            match polled {
                 Ok(Some(s)) => break Some(s),
                 Ok(None) if started.elapsed() > timeout => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    stop_child(&Running {
+                        id,
+                        child: child.clone(),
+                    });
                     break None;
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(250)),
@@ -632,35 +781,29 @@ fn start(d: &Shared, profile: &str) -> Result<()> {
         };
         // Let the output threads finish their last line.
         std::thread::sleep(Duration::from_millis(100));
-        let said = last.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let said = lock(&last).clone();
         rescan(&d2);
         let mut st = d2.lock();
-        st.starting.retain(|p| p != &profile);
+        if st.children.get(&profile).is_some_and(|r| r.id == id) {
+            st.children.remove(&profile);
+        }
+        // A session that exists (the sign-in still waiting, say) speaks for
+        // itself; only a start with nothing to show for it fails here.
         match status {
-            Some(s) if s.success() => st.m.start_done(&profile),
+            Some(s) if s.success() => st.m.start_exited(&profile, id, now()),
             Some(s) => {
-                // A session that exists (the sign-in still waiting, say)
-                // speaks for itself; only a start with nothing to show for
-                // it is a failure here.
-                if st.m.path_of(&profile).is_none() {
-                    let why = if said.is_empty() {
-                        format!("openvpn3 session-start exited with {s}")
-                    } else {
-                        said
-                    };
-                    st.m.start_failed(&profile, why);
+                let why = if said.is_empty() {
+                    format!("openvpn3 session-start exited with {s}")
                 } else {
-                    st.m.start_done(&profile);
-                }
+                    said
+                };
+                st.m.start_failed(&profile, id, why);
             }
-            None => {
-                if st.m.path_of(&profile).is_none() {
-                    st.m.start_failed(
-                        &profile,
-                        "openvpn3 session-start did not finish in time".into(),
-                    );
-                }
-            }
+            None => st.m.start_failed(
+                &profile,
+                id,
+                "openvpn3 session-start did not finish in time".into(),
+            ),
         }
         refresh(&d2, &mut st);
     });
@@ -671,10 +814,7 @@ fn start(d: &Shared, profile: &str) -> Result<()> {
 fn pick(st: &State, profile: Option<String>) -> Result<String> {
     match profile {
         Some(p) if st.m.cfg.profile(&p).is_some() => Ok(p),
-        Some(p) => Err(anyhow!(
-            "there is no profile `{p}` in {}",
-            paths::tilde(&paths::config_file())
-        )),
+        Some(p) => Err(anyhow!(no_profile(&st.m.cfg, &p))),
         None => {
             st.m.cfg
                 .default_profile()
@@ -689,16 +829,25 @@ fn pick(st: &State, profile: Option<String>) -> Result<String> {
     }
 }
 
+/// Says which profiles there are to someone who named another.
+pub(crate) fn no_profile(cfg: &Config, name: &str) -> String {
+    let names: Vec<&str> = cfg.profiles.iter().map(|p| p.name.as_str()).collect();
+    if names.is_empty() {
+        format!(
+            "there is no profile `{name}`; {} has none",
+            paths::tilde(&paths::config_file())
+        )
+    } else {
+        format!(
+            "there is no profile `{name}`; there {} {}",
+            if names.len() == 1 { "is" } else { "are" },
+            names.join(", ")
+        )
+    }
+}
+
 fn connect(d: &Shared, profile: Option<String>) -> Result<String> {
     let name = pick(&d.lock(), profile)?;
-    // A broken openvpn3 gets a fresh look first: it may have been rebuilt.
-    if d.lock().m.doctor().broken() {
-        examine(d);
-        let st = d.lock();
-        if st.m.doctor().broken() {
-            return Err(anyhow!("{}; see `tablet doctor`", st.m.doctor().summary()));
-        }
-    }
     let phase = d.lock().m.phase(&name);
     match phase {
         Phase::Held => return Ok(format!("{name} is already connected")),
@@ -708,72 +857,126 @@ fn connect(d: &Shared, profile: Option<String>) -> Result<String> {
         Phase::Stale | Phase::Failed | Phase::Dropped => return reconnect(d, Some(name)),
         Phase::Off => {}
     }
-    start(d, &name)?;
+    launch(d, &name, true)?;
     Ok(format!("connecting {name}"))
 }
 
-/// Ends a profile's sessions (or every session when `profile` is None).
-fn disconnect(d: &Shared, profile: Option<String>) -> Result<String> {
-    let (paths, names) = {
-        let mut st = d.lock();
-        match profile {
-            Some(p) => {
-                let name = pick(&st, Some(p))?;
-                st.m.stopping(&name);
-                (st.m.paths_of(&name), vec![name])
-            }
-            None => {
-                let names: Vec<String> = st.m.cfg.profiles.iter().map(|p| p.name.clone()).collect();
-                for n in &names {
-                    st.m.stopping(n);
-                }
-                let mut paths: Vec<String> = names.iter().flat_map(|n| st.m.paths_of(n)).collect();
-                paths.extend(st.m.snap.others.iter().map(|o| o.path.clone()));
-                (paths, names)
-            }
-        }
-    };
+/// What a disconnect ends.
+enum Ending {
+    Profile(String),
+    /// One session, by path (one no profile claims).
+    Session(String),
+    Everything,
+}
+
+fn disconnect(d: &Shared, what: Ending) -> Result<String> {
+    let mut children = vec![];
+    let mut cancelled = vec![];
+    let mut ended: Vec<String> = vec![];
+    let mut by_profile: Vec<(String, Vec<String>)> = vec![];
+    let mut asked: Option<String> = None;
+    let mut others = vec![];
     {
         let mut st = d.lock();
+        let names = match &what {
+            Ending::Profile(p) => {
+                let name = pick(&st, Some(p.clone()))?;
+                asked = Some(name.clone());
+                vec![name]
+            }
+            Ending::Everything => st.m.cfg.profiles.iter().map(|p| p.name.clone()).collect(),
+            Ending::Session(path) => {
+                let Some(o) = st.m.snap.others.iter().find(|o| &o.path == path) else {
+                    return Err(anyhow!("that session is gone"));
+                };
+                others.push((o.path.clone(), short_config(&o.config_name)));
+                vec![]
+            }
+        };
+        if matches!(what, Ending::Everything) {
+            others.extend(
+                st.m.snap
+                    .others
+                    .iter()
+                    .map(|o| (o.path.clone(), short_config(&o.config_name))),
+            );
+        }
+        for n in names {
+            let paths = st.m.paths_of(&n);
+            let was_starting = st.m.stopping(&n, now());
+            children.extend(st.children.remove(&n));
+            if was_starting {
+                cancelled.push(n.clone());
+            } else if !paths.is_empty() {
+                ended.push(n.clone());
+            }
+            by_profile.push((n, paths));
+        }
         refresh(d, &mut st);
     }
+    for c in &children {
+        stop_child(c);
+    }
     let mut errors = vec![];
-    for p in &paths {
-        if let Err(e) = d.driver.disconnect(p) {
-            errors.push(format!("{e:#}"));
+    for (name, paths) in &by_profile {
+        for p in paths {
+            if let Err(e) = d.driver.disconnect(p) {
+                errors.push((Some(name.clone()), p.clone(), format!("{e:#}")));
+            }
+        }
+    }
+    for (path, label) in others {
+        match d.driver.disconnect(&path) {
+            Ok(()) => ended.push(label),
+            Err(e) => errors.push((None, path, format!("{e:#}"))),
         }
     }
     rescan(d);
-    if !errors.is_empty() {
-        return Err(anyhow!(errors.join("; ")));
+    // A session that went away by itself meanwhile is not a refusal.
+    errors.retain(|(name, path, _)| {
+        let mut st = d.lock();
+        let there = st.m.known(path);
+        if there && let Some(n) = name {
+            st.m.refused(n);
+            refresh(d, &mut st);
+        }
+        there
+    });
+    for n in cancelled.clone() {
+        let d = d.clone();
+        std::thread::spawn(move || sweep(&d, &n));
     }
-    Ok(if paths.is_empty() {
-        format!("{} had no session", names.join(", "))
-    } else {
-        format!("disconnected {}", names.join(", "))
+    if !errors.is_empty() {
+        let said: Vec<String> = errors.into_iter().map(|(_, _, e)| e).collect();
+        return Err(anyhow!(said.join("; ")));
+    }
+    let mut said = vec![];
+    if !cancelled.is_empty() {
+        said.push(format!("cancelled connecting {}", cancelled.join(", ")));
+    }
+    if !ended.is_empty() {
+        said.push(format!("disconnected {}", ended.join(", ")));
+    }
+    Ok(match (said.is_empty(), asked) {
+        (false, _) => said.join("; "),
+        (true, Some(n)) => format!("{n} had no session"),
+        (true, None) => "nothing was connected".into(),
     })
+}
+
+/// A session's config by its last part: `other.ovpn`.
+fn short_config(config: &str) -> String {
+    config.rsplit('/').next().unwrap_or(config).to_string()
 }
 
 fn reconnect(d: &Shared, profile: Option<String>) -> Result<String> {
     let name = pick(&d.lock(), profile)?;
-    let paths = {
-        let mut st = d.lock();
-        st.m.stopping(&name);
-        st.m.paths_of(&name)
-    };
-    for p in &paths {
-        let _ = d.driver.disconnect(p);
-    }
-    if !paths.is_empty() {
-        // Give the old tunnel a moment to go, so the new one gets its
-        // routes.
-        std::thread::sleep(Duration::from_millis(600));
-    }
-    start(d, &name)?;
+    launch(d, &name, false)?;
     Ok(format!("reconnecting {name}"))
 }
 
 fn ack(d: &Shared, profile: Option<String>) -> Result<String> {
+    let named = profile.is_some();
     let names: Vec<String> = {
         let st = d.lock();
         match profile {
@@ -788,26 +991,35 @@ fn ack(d: &Shared, profile: Option<String>) -> Result<String> {
             }
         }
     };
+    let mut done = vec![];
     for n in &names {
-        let (paths, failed) = {
+        let dead = {
             let mut st = d.lock();
-            let failed = st.m.phase(n) == Phase::Failed;
-            st.m.ack(n);
+            let Some(dead) = st.m.ack(n, now()) else {
+                if named {
+                    return Err(anyhow!(
+                        "{n} is {}; there is nothing to dismiss",
+                        st.m.phase(n).label()
+                    ));
+                }
+                continue;
+            };
             refresh(d, &mut st);
-            (st.m.paths_of(n), failed)
+            dead
         };
+        done.push(n.clone());
         // A failed session that lingers is cleared away.
-        if failed {
-            for p in &paths {
-                let _ = d.driver.disconnect(p);
+        for p in &dead {
+            if d.driver.disconnect(p).is_err() {
+                d.lock().m.refused(n);
             }
         }
     }
     rescan(d);
-    Ok(if names.is_empty() {
+    Ok(if done.is_empty() {
         "nothing to dismiss".into()
     } else {
-        format!("dismissed {}", names.join(", "))
+        format!("dismissed {}", done.join(", "))
     })
 }
 
@@ -1094,7 +1306,14 @@ fn handle(d: Shared, stream: Stream, guard: Guard) {
             }
             Request::BoardVisible { .. } => Reply::ok(),
             Request::Connect { profile } => result(connect(&d, profile)),
-            Request::Disconnect { profile } => result(disconnect(&d, profile)),
+            Request::Disconnect { profile, session } => result(disconnect(
+                &d,
+                match (profile, session) {
+                    (Some(p), _) => Ending::Profile(p),
+                    (None, Some(path)) => Ending::Session(path),
+                    (None, None) => Ending::Everything,
+                },
+            )),
             Request::Reconnect { profile } => result(reconnect(&d, profile)),
             Request::Ack { profile } => result(ack(&d, profile)),
             Request::OpenSignIn { profile } => result(open_signin(&d, profile)),
@@ -1197,7 +1416,7 @@ pub fn run() -> Result<i32> {
             board_started: None,
             due: HashMap::new(),
             resolved: HashMap::new(),
-            starting: vec![],
+            children: HashMap::new(),
         }),
         cv: Condvar::new(),
         driver,

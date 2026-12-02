@@ -256,6 +256,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             Ok(misused(name, "name a profile or say --all, not both"))
         }
         "disconnect" => self::command(Request::Disconnect {
+            session: None,
             profile: if a.flag("--all") {
                 None
             } else {

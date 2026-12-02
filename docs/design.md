@@ -143,10 +143,21 @@ Act:
   itself. The CLI exits once the session runs in the background; a
   non-zero exit with no session to show for it fails the profile with the
   CLI's last line ("New tunnel did not respond").
-- **Disconnect**: the session's `Disconnect` method.
-- **Reconnect**: `Disconnect` on every session the profile has, 600 ms,
-  then a new `session-start`. The sessions that existed when the connect
-  began are remembered, and none of them can be taken for the new one.
+  One start per profile runs at a time, and each has a number: what a
+  cancelled or replaced start still says is ignored.
+- **Disconnect**: the session's `Disconnect` method. While a start runs it
+  is stopped too (SIGINT, then SIGKILL after 1.5 seconds), and a session
+  that still turns up within 3 seconds of the cancel is ended. A new start
+  waits for that. A disconnect openvpn3 refuses, or that has not happened
+  after 15 seconds, is forgotten, so a later drop is still a drop.
+- **Reconnect**: what could stop the new session (openvpn3 broken, the
+  `.ovpn` missing) is looked at first, and nothing is ended when it would.
+  Then `Disconnect` on every session the profile has, up to 3 seconds for
+  them to go, and a new `session-start`. The sessions that existed when the
+  connect began are remembered, and none of them can be taken for the new
+  one. When openvpn3 will not end the old one, nothing is started beside it.
+- **Dismiss** (`ack`) is for `failed` and `dropped` only; it ends a dead
+  session that lingers.
 
 Status codes are openvpn3's `StatusMinor`:
 
@@ -168,7 +179,8 @@ session at `CONN_CONNECTING` indefinitely.
 
 A profile owns a session when the session's `config_name` is the profile's
 `ovpn` (as written, with `~` expanded, or the same file through another
-path) or the profile's name. The newest owned session counts. Sessions no
+path) or the profile's name. A connected owned session counts, else the
+newest. Sessions no
 profile owns are listed apart and count only toward a frost lamp.
 
 Each refresh derives every profile's **phase** from its session and the
@@ -352,6 +364,7 @@ request. Shapes follow Roundhouse's, Switchyard's and Tannoy's.
 {"cmd":"board_visible","visible":true}
 {"cmd":"connect","profile":"work"}
 {"cmd":"disconnect","profile":null}
+{"cmd":"disconnect","session":"/net/openvpn/v3/sessions/abc"}
 {"cmd":"reconnect","profile":null}
 {"cmd":"check","profile":null}
 {"cmd":"ack","profile":"work"}
@@ -364,7 +377,8 @@ request. Shapes follow Roundhouse's, Switchyard's and Tannoy's.
 ```
 
 `profile: null` means the default profile, except for `disconnect` (every
-session) and `check` (every connected profile). Replies are `{"ok":true}`
+session, or the one `session` names by its path, when no profile claims it)
+and `check` (every connected profile). Replies are `{"ok":true}`
 with optional `snapshot` (`check`, `doctor`, `snapshot`), `message` (what a
 command did), `version` and `stale` (`ping`), or `{"ok":false,"error":..}`.
 `ask` replies only when the request settles.

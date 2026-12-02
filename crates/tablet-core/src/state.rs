@@ -26,6 +26,25 @@ pub enum Effect {
     /// An agent's request is settled: `Ok` once the profile is held,
     /// `Err(why)` when you declined or the connect failed.
     Resolve(u64, Result<(), String>),
+    /// End this session: a start that was cancelled left it behind.
+    End(String),
+}
+
+/// How long after a cancelled start its session may still turn up.
+const STRAYS_FOR: f64 = 3.0;
+/// How long a disconnect you asked for may take before the session counts
+/// as staying.
+const STOPPING_FOR: f64 = 15.0;
+/// How long after `session-start` is done its session may take to show up.
+const SHOWS_UP: f64 = 10.0;
+
+/// A `session-start` with no session to show for it yet.
+#[derive(Debug, Clone, PartialEq)]
+struct Start {
+    id: u64,
+    at: f64,
+    /// When the CLI exited.
+    exited: Option<f64>,
 }
 
 /// The daemon's memory of one profile between refreshes.
@@ -44,16 +63,19 @@ struct Track {
     kind_since: f64,
     /// When that session was first seen connected.
     connected_at: Option<f64>,
-    /// You (or an agent you answered) asked to connect, at this time; no
-    /// session has shown up yet.
-    connecting: Option<f64>,
-    /// `session-start` exited with an error.
+    /// You (or an agent you answered) asked to connect; no session has
+    /// shown up yet.
+    start: Option<Start>,
+    /// Why the last connect failed before it had a session.
     start_error: Option<String>,
     /// Sessions the profile had when the connect began: none of them is
     /// the new one (a Reconnect is still ending them).
     before: Vec<String>,
-    /// You asked to disconnect: an ending session is expected.
-    stopping: bool,
+    /// You asked to disconnect, at this time: an ending session is expected.
+    stopping: Option<f64>,
+    /// A cancelled start may still leave a session behind, until this time
+    /// and besides these.
+    strays: Option<(f64, Vec<String>)>,
     checks: Option<Report>,
     /// Checks in a row in which every probe failed.
     fails: u32,
@@ -74,6 +96,7 @@ pub struct Model {
     tombs: std::collections::VecDeque<(String, u64)>,
     /// The last read that began, and the newest whole scan taken in.
     reads: u64,
+    starts: u64,
     scanned: u64,
     /// Sessions openvpn3 lists that nobody could read yet.
     unread: bool,
@@ -201,6 +224,11 @@ impl Model {
         }
     }
 
+    /// A session that is there as far as anyone knows.
+    pub fn known(&self, path: &str) -> bool {
+        self.sessions.contains_key(path)
+    }
+
     /// openvpn3 has sessions, known or not, so it is worth reading.
     pub fn watching(&self) -> bool {
         self.unread || !self.sessions.is_empty()
@@ -214,18 +242,16 @@ impl Model {
             .map(|p| p.name.clone())
     }
 
-    /// The newest session a profile owns.
-    fn session_of(&self, p: &Profile) -> Option<&Session> {
+    /// The session that counts: one that is connected, else the newest.
+    /// `before` are sessions a new start is replacing.
+    fn session_of(&self, p: &Profile, before: &[String]) -> Option<&Session> {
         self.sessions
             .values()
-            .filter(|s| p.owns(&s.config_name))
-            .max_by(|a, b| a.created.total_cmp(&b.created))
-    }
-
-    /// The session path for a profile, for Disconnect.
-    pub fn path_of(&self, profile: &str) -> Option<String> {
-        let p = self.cfg.profile(profile)?;
-        self.session_of(p).map(|s| s.path.clone())
+            .filter(|s| p.owns(&s.config_name) && !before.contains(&s.path))
+            .max_by(|a, b| {
+                let up = |s: &Session| s.status.kind() == Kind::Connected;
+                up(a).cmp(&up(b)).then(a.created.total_cmp(&b.created))
+            })
     }
 
     /// Every session path a profile owns (a failed one may linger beside a
@@ -241,55 +267,128 @@ impl Model {
             .collect()
     }
 
-    /// You asked to connect (the daemon starts `session-start`).
-    pub fn connecting(&mut self, profile: &str, now: f64) {
+    /// Begins a connect and returns its number, unless one is under way
+    /// already. With `only_if_off` a profile in any other phase is left
+    /// alone. Deciding and beginning are one step, so two clicks at once
+    /// never start two sessions.
+    pub fn begin_start(
+        &mut self,
+        profile: &str,
+        only_if_off: bool,
+        now: f64,
+    ) -> Result<u64, Phase> {
         let before = self.paths_of(profile);
-        if let Some(t) = self.tracks.get_mut(profile) {
-            t.before = before;
-            t.connecting = Some(now);
-            t.start_error = None;
-            t.stopping = false;
-            t.fails = 0;
-            t.silence.reset();
+        self.starts += 1;
+        let id = self.starts;
+        let t = self.tracks.entry(profile.to_string()).or_default();
+        if t.start.is_some() || (only_if_off && t.phase != Phase::Off) {
+            return Err(t.phase);
         }
+        t.before = before;
+        t.start = Some(Start {
+            id,
+            at: now,
+            exited: None,
+        });
+        t.start_error = None;
+        t.stopping = None;
+        t.fails = 0;
+        t.silence.reset();
+        Ok(id)
     }
 
-    /// `session-start` failed before a session showed up.
-    pub fn start_failed(&mut self, profile: &str, why: String) {
-        if let Some(t) = self.tracks.get_mut(profile) {
+    /// This connect is the one under way and nobody cancelled it.
+    pub fn starting(&self, profile: &str, id: u64) -> bool {
+        self.tracks
+            .get(profile)
+            .and_then(|t| t.start.as_ref())
+            .is_some_and(|s| s.id == id)
+    }
+
+    /// A connect failed before a session showed up. Ignored for one that
+    /// was cancelled, or replaced by a newer one.
+    pub fn start_failed(&mut self, profile: &str, id: u64, why: String) {
+        if let Some(t) = self.tracks.get_mut(profile)
+            && t.start.as_ref().is_some_and(|s| s.id == id)
+        {
+            t.start = None;
             t.start_error = Some(why);
         }
     }
 
-    /// `session-start` finished; the session is the bus's business now.
-    pub fn start_done(&mut self, profile: &str) {
+    /// A connect that could not even begin: the profile says why.
+    pub fn cannot_start(&mut self, profile: &str, why: String) {
         if let Some(t) = self.tracks.get_mut(profile)
-            && t.start_error.is_none()
-            && t.path.is_some()
+            && matches!(t.phase, Phase::Off | Phase::Failed | Phase::Dropped)
+            && t.start.is_none()
         {
-            t.connecting = None;
+            t.start_error = Some(why);
         }
     }
 
-    /// You asked to disconnect (or dismissed a dead session).
-    pub fn stopping(&mut self, profile: &str) {
-        if let Some(t) = self.tracks.get_mut(profile) {
-            t.stopping = true;
-            t.connecting = None;
+    /// `session-start` exited well; its session is the bus's business now.
+    pub fn start_exited(&mut self, profile: &str, id: u64, now: f64) {
+        if let Some(s) = self
+            .tracks
+            .get_mut(profile)
+            .and_then(|t| t.start.as_mut())
+            .filter(|s| s.id == id)
+        {
+            s.exited = Some(now);
         }
     }
 
-    /// You dismissed a red lamp.
-    pub fn ack(&mut self, profile: &str) {
-        if let Some(t) = self.tracks.get_mut(profile) {
-            t.stopping = true;
-            t.connecting = None;
-            t.start_error = None;
-            if matches!(t.phase, Phase::Dropped | Phase::Failed) {
-                t.phase = Phase::Off;
-                t.reason = None;
-            }
+    /// You asked to disconnect. True when that cancels a connect.
+    pub fn stopping(&mut self, profile: &str, now: f64) -> bool {
+        let known = self.paths_of(profile);
+        let Some(t) = self.tracks.get_mut(profile) else {
+            return false;
+        };
+        let cancelled = t.start.take().is_some();
+        if cancelled {
+            t.strays = Some((now + STRAYS_FOR, known.clone()));
         }
+        t.start_error = None;
+        if known.is_empty() {
+            // Nothing to wait for: whatever was red is settled.
+            t.phase = match t.phase {
+                Phase::Failed | Phase::Dropped => Phase::Off,
+                other => other,
+            };
+        }
+        t.stopping = (cancelled || !known.is_empty()).then_some(now);
+        cancelled
+    }
+
+    /// openvpn3 would not end a session you asked it to end.
+    pub fn refused(&mut self, profile: &str) {
+        if let Some(t) = self.tracks.get_mut(profile) {
+            t.stopping = None;
+        }
+    }
+
+    /// No session of a cancelled start can turn up any more.
+    pub fn settled(&self, profile: &str, now: f64) -> bool {
+        self.tracks
+            .get(profile)
+            .and_then(|t| t.strays.as_ref())
+            .is_none_or(|(until, _)| now >= *until)
+    }
+
+    /// You dismissed a red profile: the dead sessions to end with it, or
+    /// `None` when it is not red.
+    pub fn ack(&mut self, profile: &str, now: f64) -> Option<Vec<String>> {
+        if !matches!(self.phase(profile), Phase::Failed | Phase::Dropped) {
+            return None;
+        }
+        let dead = self.paths_of(profile);
+        let t = self.tracks.get_mut(profile)?;
+        t.start = None;
+        t.start_error = None;
+        t.stopping = (!dead.is_empty()).then_some(now);
+        t.phase = Phase::Off;
+        t.reason = None;
+        Some(dead)
     }
 
     pub fn checking(&mut self, profile: &str, on: bool) {
@@ -378,20 +477,37 @@ impl Model {
         let mut views = vec![];
         let default = self.cfg.default_profile().map(|p| p.name.clone());
         for p in &profiles {
-            // While a new session is being started, the ones from before
-            // (ending, or failed) are not it.
-            let before = self
-                .tracks
-                .get(&p.name)
-                .filter(|t| t.connecting.is_some())
-                .map(|t| t.before.clone())
-                .unwrap_or_default();
-            let session = self
-                .sessions
-                .values()
-                .filter(|s| p.owns(&s.config_name) && !before.contains(&s.path))
-                .max_by(|a, b| a.created.total_cmp(&b.created))
-                .cloned();
+            // Sessions from before the last connect (ending, or failed) are
+            // not the one it started, for as long as they linger.
+            let owned = self.paths_of(&p.name);
+            let before = {
+                let t = self.tracks.entry(p.name.clone()).or_default();
+                t.before.retain(|b| owned.contains(b));
+                t.before.clone()
+            };
+            let session = self.session_of(p, &before).cloned();
+            // What a cancelled start left behind is ended, not shown.
+            let t = self.tracks.entry(p.name.clone()).or_default();
+            if let Some((until, known)) = &mut t.strays {
+                if t.start.is_none() {
+                    for path in owned.iter().filter(|o| !known.contains(o)) {
+                        effects.push(Effect::End(path.clone()));
+                    }
+                    known.extend(
+                        owned
+                            .iter()
+                            .filter(|o| !known.contains(o))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                if now >= *until {
+                    t.strays = None;
+                }
+            }
+            if t.stopping.is_some_and(|at| now - at > STOPPING_FOR) {
+                t.stopping = None;
+            }
             let silence_limit = self.cfg.checks.silence as f64;
             let grace = self.cfg.checks.grace as f64;
             let start_timeout = self.cfg.openvpn3.start_timeout as f64 + 10.0;
@@ -430,9 +546,9 @@ impl Model {
                                 now
                             });
                     }
-                    if kind != Kind::Starting || s.failure().is_some() {
-                        t.connecting = None;
-                        t.before.clear();
+                    // The session a start was for is here.
+                    if t.start.take().is_some() || kind == Kind::Connected {
+                        t.start_error = None;
                     }
                 }
                 None => {
@@ -446,8 +562,8 @@ impl Model {
                 }
             }
             // A disconnect you asked for is over once its session is gone.
-            if session.is_none() && matches!(phase, Phase::Off | Phase::Dropped) {
-                t.stopping = false;
+            if owned.is_empty() && t.strays.is_none() {
+                t.stopping = None;
             }
 
             if phase != t.phase {
@@ -470,14 +586,17 @@ impl Model {
                 t.phase = phase;
                 t.since = now;
             }
+            if phase == Phase::Failed && t.start.take().is_some() {
+                t.start_error = reason.clone();
+            }
             t.seen = true;
             t.reason = reason.clone();
 
             let busy = if t.checking {
                 Some("checking".to_string())
-            } else if t.stopping && session.is_some() {
+            } else if t.stopping.is_some() && session.is_some() {
                 Some("disconnecting".to_string())
-            } else if t.connecting.is_some() && session.is_none() {
+            } else if t.start.is_some() {
                 Some("connecting".to_string())
             } else {
                 None
@@ -568,19 +687,25 @@ fn derive(
     // The same session as last time (its status may have moved on).
     let same = |s: &Session| t.path.as_deref() == Some(&s.path);
     let Some(s) = s else {
-        if let Some(at) = t.connecting {
-            if let Some(e) = &t.start_error {
-                return (Phase::Failed, Some(e.clone()));
-            }
-            if now - at > start_timeout {
+        if let Some(e) = &t.start_error {
+            return (Phase::Failed, Some(e.clone()));
+        }
+        if let Some(start) = &t.start {
+            if now - start.at > start_timeout {
                 return (
                     Phase::Failed,
                     Some("openvpn3 never started a session".into()),
                 );
             }
+            if start.exited.is_some_and(|at| now - at > SHOWS_UP) {
+                return (
+                    Phase::Failed,
+                    Some("openvpn3 said it started a session, and there is none".into()),
+                );
+            }
             return (Phase::Starting, Some("starting openvpn3".into()));
         }
-        if t.stopping {
+        if t.stopping.is_some() {
             return (Phase::Off, None);
         }
         return match t.phase {
@@ -600,7 +725,8 @@ fn derive(
     };
     let kind = s.status.kind();
     // Dismissed or disconnected on purpose: what is left of it is going.
-    if t.stopping && (matches!(kind, Kind::Failed | Kind::Ended) || s.failure().is_some()) {
+    if t.stopping.is_some() && (matches!(kind, Kind::Failed | Kind::Ended) || s.failure().is_some())
+    {
         return (Phase::Off, None);
     }
     let kind_since = if same(s) && t.kind == Some(kind) {
@@ -748,6 +874,16 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         m.scan(r, Some(Scan::of(list)), now);
     }
 
+    fn begin(m: &mut Model, now: f64) -> u64 {
+        m.begin_start("work", false, now).unwrap()
+    }
+
+    fn connected(m: &mut Model, path: &str) {
+        sessions(m, vec![session(path, minor::CONN_CONNECTED, 0.0)], 0.0);
+        m.refresh(0.0);
+        assert_eq!(phase(m), Phase::Held);
+    }
+
     /// One session read on its own.
     fn read(m: &mut Model, s: Session, now: f64) {
         let r = m.begin_read();
@@ -800,7 +936,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         let mut m = Model::new(cfg(), None, vec![]);
         m.refresh(0.0);
         assert_eq!(phase(&m), Phase::Off);
-        m.connecting("work", 1.0);
+        begin(&mut m, 1.0);
         m.refresh(1.0);
         assert_eq!(phase(&m), Phase::Starting);
         assert_eq!(m.snap.lamp, "connecting");
@@ -868,7 +1004,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         // Still red later.
         m.refresh(500.0);
         assert_eq!(phase(&m), Phase::Dropped);
-        m.ack("work");
+        m.ack("work", 1.0).unwrap();
         m.refresh(501.0);
         assert_eq!(phase(&m), Phase::Off);
         assert_eq!(m.snap.lamp, "off");
@@ -978,7 +1114,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
             0.0,
         );
         m.refresh(0.0);
-        m.stopping("work");
+        m.stopping("work", 0.5);
         m.status(
             "/s/1",
             Status {
@@ -1025,7 +1161,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         );
         assert_eq!(m.snap.lamp, "failed");
         // Dismissed: the dead session is being disconnected, so it is off.
-        m.ack("work");
+        m.ack("work", 1.0).unwrap();
         let e = m.refresh(1.0);
         assert_eq!(phase(&m), Phase::Off);
         m.status(
@@ -1073,7 +1209,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
             100.0,
         );
         m.refresh(100.0);
-        m.stopping("work");
+        m.stopping("work", 100.2);
         m.status(
             "/s/1",
             Status {
@@ -1085,7 +1221,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         m.refresh(100.5);
         assert_eq!(phase(&m), Phase::Off);
         // Connect again while the old one is still listed as ending.
-        m.connecting("work", 100.8);
+        begin(&mut m, 100.8);
         let e = m.refresh(100.8);
         assert_eq!(phase(&m), Phase::Starting);
         assert!(whats(&e).is_empty());
@@ -1112,7 +1248,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     fn a_new_session_that_fails_at_once_is_failed() {
         let mut m = Model::new(cfg(), None, vec![]);
         m.refresh(0.0);
-        m.connecting("work", 1.0);
+        begin(&mut m, 1.0);
         sessions(
             &mut m,
             vec![session("/s/1", minor::CONN_AUTH_FAILED, 1.5)],
@@ -1120,6 +1256,155 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         );
         m.refresh(2.0);
         assert_eq!(phase(&m), Phase::Failed);
+    }
+
+    #[test]
+    fn one_start_at_a_time() {
+        let mut m = Model::new(cfg(), None, vec![]);
+        m.refresh(0.0);
+        let id = m.begin_start("work", true, 1.0).unwrap();
+        assert!(m.begin_start("work", true, 1.0).is_err());
+        assert!(m.begin_start("work", false, 1.0).is_err());
+        assert!(m.starting("work", id));
+        // A connect leaves a profile that is up alone.
+        let mut m = Model::new(cfg(), None, vec![]);
+        connected(&mut m, "/s/1");
+        assert_eq!(m.begin_start("work", true, 1.0), Err(Phase::Held));
+    }
+
+    #[test]
+    fn a_cancelled_start_stays_cancelled() {
+        let mut m = Model::new(cfg(), None, vec![]);
+        m.refresh(0.0);
+        let id = begin(&mut m, 1.0);
+        m.refresh(1.0);
+        assert!(m.stopping("work", 1.5));
+        m.refresh(1.5);
+        assert_eq!(phase(&m), Phase::Off);
+        assert!(!m.starting("work", id) && !m.settled("work", 2.0));
+        // What it still left behind is ended, once.
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_CONNECTING, 2.0)],
+            2.0,
+        );
+        let e = m.refresh(2.0);
+        assert!(e.contains(&Effect::End("/s/1".into())));
+        assert!(!m.refresh(2.1).contains(&Effect::End("/s/1".into())));
+        // Its late word changes nothing for a newer start.
+        sessions(&mut m, vec![], 3.0);
+        m.refresh(4.6);
+        assert!(m.settled("work", 4.6));
+        let newer = begin(&mut m, 5.0);
+        m.start_failed("work", id, "killed".into());
+        m.refresh(5.0);
+        assert_eq!(phase(&m), Phase::Starting);
+        assert!(m.starting("work", newer));
+    }
+
+    #[test]
+    fn a_session_started_by_hand_long_after_a_cancel_is_kept() {
+        let mut m = Model::new(cfg(), None, vec![]);
+        m.refresh(0.0);
+        begin(&mut m, 1.0);
+        m.stopping("work", 1.5);
+        m.refresh(10.0);
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_CONNECTED, 11.0)],
+            11.0,
+        );
+        let e = m.refresh(11.0);
+        assert!(!e.iter().any(|x| matches!(x, Effect::End(_))));
+        assert_eq!(phase(&m), Phase::Held);
+    }
+
+    #[test]
+    fn a_start_with_nothing_to_show_fails() {
+        let mut m = Model::new(cfg(), None, vec![]);
+        m.refresh(0.0);
+        let id = begin(&mut m, 1.0);
+        m.start_exited("work", id, 3.0);
+        m.refresh(4.0);
+        assert_eq!(phase(&m), Phase::Starting);
+        m.refresh(14.0);
+        assert_eq!(phase(&m), Phase::Failed);
+        // And does not stand in the way of the next one.
+        assert!(m.begin_start("work", false, 15.0).is_ok());
+        // Past the CLI's own time limit too.
+        let mut m = Model::new(cfg(), None, vec![]);
+        m.refresh(0.0);
+        begin(&mut m, 1.0);
+        m.refresh(400.0);
+        assert_eq!(phase(&m), Phase::Failed);
+        assert!(m.begin_start("work", false, 401.0).is_ok());
+    }
+
+    #[test]
+    fn a_connect_that_cannot_begin_says_why() {
+        let mut m = Model::new(cfg(), None, vec![]);
+        m.refresh(0.0);
+        m.cannot_start("work", "~/work.ovpn does not exist".into());
+        m.refresh(1.0);
+        assert_eq!(phase(&m), Phase::Failed);
+        // Never over a tunnel that is there.
+        let mut m = Model::new(cfg(), None, vec![]);
+        connected(&mut m, "/s/1");
+        m.cannot_start("work", "openvpn3 is broken".into());
+        m.refresh(1.0);
+        assert_eq!(phase(&m), Phase::Held);
+    }
+
+    #[test]
+    fn dismissing_is_only_for_red() {
+        let mut m = Model::new(cfg(), None, vec![]);
+        connected(&mut m, "/s/1");
+        assert_eq!(m.ack("work", 1.0), None);
+        // So a real drop later is still red.
+        sessions(&mut m, vec![], 2.0);
+        m.refresh(2.0);
+        assert_eq!(phase(&m), Phase::Dropped);
+        assert_eq!(m.ack("work", 3.0), Some(vec![]));
+        m.refresh(3.0);
+        assert_eq!(phase(&m), Phase::Off);
+    }
+
+    #[test]
+    fn a_disconnect_that_does_not_happen_is_forgotten() {
+        for how in ["refused", "ignored"] {
+            let mut m = Model::new(cfg(), None, vec![]);
+            connected(&mut m, "/s/1");
+            m.stopping("work", 1.0);
+            m.refresh(1.0);
+            assert_eq!(
+                m.snap.profile("work").unwrap().busy.as_deref(),
+                Some("disconnecting")
+            );
+            if how == "refused" {
+                m.refused("work");
+            }
+            m.refresh(20.0);
+            assert_eq!(m.snap.profile("work").unwrap().busy, None, "{how}");
+            sessions(&mut m, vec![], 30.0);
+            m.refresh(30.0);
+            assert_eq!(phase(&m), Phase::Dropped, "{how}");
+        }
+    }
+
+    #[test]
+    fn a_failed_session_beside_a_working_one_does_not_hide_it() {
+        let mut m = Model::new(cfg(), None, vec![]);
+        sessions(
+            &mut m,
+            vec![
+                session("/s/1", minor::CONN_CONNECTED, 10.0),
+                session("/s/2", minor::CONN_AUTH_FAILED, 20.0),
+            ],
+            30.0,
+        );
+        m.refresh(30.0);
+        assert_eq!(phase(&m), Phase::Held);
+        assert_eq!(m.paths_of("work").len(), 2, "both end with it");
     }
 
     #[test]
@@ -1227,8 +1512,8 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     #[test]
     fn a_failed_start_says_why() {
         let mut m = Model::new(cfg(), None, vec![]);
-        m.connecting("work", 0.0);
-        m.start_failed("work", "New tunnel did not respond".into());
+        let id = begin(&mut m, 0.0);
+        m.start_failed("work", id, "New tunnel did not respond".into());
         m.refresh(1.0);
         assert_eq!(phase(&m), Phase::Failed);
         assert_eq!(
@@ -1250,7 +1535,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         m.refresh(1.0);
         assert_eq!(m.snap.lamp, "asking");
         assert_eq!(m.answer(id, true).as_deref(), Some("work"));
-        m.connecting("work", 2.0);
+        begin(&mut m, 2.0);
         sessions(
             &mut m,
             vec![session("/s/1", minor::CONN_CONNECTED, 3.0)],

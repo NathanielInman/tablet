@@ -51,10 +51,13 @@ pub enum Request {
         #[serde(default)]
         profile: Option<String>,
     },
-    /// Ends a profile's sessions (`null`: every session Tablet knows).
+    /// Ends a profile's sessions, or one session that no profile claims,
+    /// by its path. With neither, every session Tablet knows.
     Disconnect {
         #[serde(default)]
         profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
     },
     /// Ends the profile's session and starts a new one.
     Reconnect {

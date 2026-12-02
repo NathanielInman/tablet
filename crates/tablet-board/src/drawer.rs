@@ -873,9 +873,12 @@ impl Drawer {
             c.append(&wrapped(&o.config_name, &["mono"]));
             c.append(&wrapped(&o.status.describe(), &["dim"]));
             c.append(&self.button(
-                "Disconnect all",
+                "Disconnect",
                 false,
-                Request::Disconnect { profile: None },
+                Request::Disconnect {
+                    profile: None,
+                    session: Some(o.path.clone()),
+                },
             ));
             self.content.append(&c);
         }
@@ -1028,6 +1031,7 @@ impl Drawer {
                     false,
                     Request::Disconnect {
                         profile: name.clone(),
+                        session: None,
                     },
                 ));
                 btns.append(&self.button(
@@ -1051,7 +1055,10 @@ impl Drawer {
                 btns.append(&self.button(
                     "Disconnect",
                     false,
-                    Request::Disconnect { profile: name },
+                    Request::Disconnect {
+                        profile: name,
+                        session: None,
+                    },
                 ));
             }
             Phase::Failed | Phase::Dropped => {
@@ -1074,10 +1081,24 @@ impl Drawer {
                         },
                     ));
                 }
-                btns.append(&self.button("Cancel", false, Request::Disconnect { profile: name }));
+                btns.append(&self.button(
+                    "Cancel",
+                    false,
+                    Request::Disconnect {
+                        profile: name,
+                        session: None,
+                    },
+                ));
             }
             Phase::Starting | Phase::Reconnecting => {
-                btns.append(&self.button("Cancel", false, Request::Disconnect { profile: name }));
+                btns.append(&self.button(
+                    "Cancel",
+                    false,
+                    Request::Disconnect {
+                        profile: name,
+                        session: None,
+                    },
+                ));
             }
         }
         c.append(&btns);
