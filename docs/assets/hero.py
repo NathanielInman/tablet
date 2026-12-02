@@ -328,7 +328,7 @@ def _now(o, spots, y, b):
     elif b.phase == "signin":
         _buttons(o, spots, x, by, [("card:signin", "Open sign-in", True), ("card:cancel", "Cancel", False)])
     elif b.phase == "held":
-        _buttons(o, spots, x, by, [("card:check", "Check now", False), ("card:reconnect", "Reconnect", False), ("card:disconnect", "Disconnect", False)])
+        _buttons(o, spots, x, by, [("card:reconnect", "Reconnect", False), ("card:check", "Check now", False), ("card:disconnect", "Disconnect", False)])
     else:
         _buttons(o, spots, x, by, [("card:reconnect", "Reconnect", True), ("card:check", "Check now", False), ("card:disconnect", "Disconnect", False)], AMBER)
     return h

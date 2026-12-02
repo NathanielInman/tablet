@@ -91,6 +91,15 @@ pub fn main() -> glib::ExitCode {
         println!("tablet-board {}", env!("CARGO_PKG_VERSION"));
         return glib::ExitCode::SUCCESS;
     }
+    // A dev build that was pointed away from the installed Tablet is another
+    // drawer than its.
+    if let Some(dir) = std::env::var_os("TABLET_RUNTIME_DIR")
+        && std::env::var_os("BAR_ANCHOR_RUNTIME_DIR").is_none()
+    {
+        let dir = std::path::Path::new(&dir).join("bar-anchor");
+        // SAFETY: nothing else runs yet.
+        unsafe { std::env::set_var("BAR_ANCHOR_RUNTIME_DIR", dir) };
+    }
     let app = gtk::Application::builder()
         .application_id("io.github.nathanielinman.Tablet")
         // The daemon decides when a drawer starts; a second one (a dev build)
@@ -131,7 +140,14 @@ pub fn main() -> glib::ExitCode {
             bar_anchor::drawers::listen("tablet", move || {
                 let _ = tx.send_blocking(Msg::OtherDrawerOpened);
             })
-            .inspect_err(|e| eprintln!("tablet-board: {e}"))
+            .inspect_err(|e| {
+                eprintln!("tablet-board: {e}");
+                // A daemon that was just started over did not know of the
+                // drawer there is, which has what it was to show by now.
+                if e.kind() == std::io::ErrorKind::AddrInUse {
+                    std::process::exit(0);
+                }
+            })
             .ok()
         };
         let drawer = Drawer::new(app, tx.clone(), shot.is_none());

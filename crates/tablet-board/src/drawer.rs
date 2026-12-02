@@ -11,9 +11,9 @@ use gtk::prelude::*;
 use gtk::{gdk, glib};
 use gtk4_layer_shell::{Edge as LsEdge, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tablet_core::config::Config;
 use tablet_core::model::{Phase, ProfileView, Snapshot};
 use tablet_core::protocol::{Event, Request};
@@ -47,6 +47,9 @@ const ERROR_FOR: Duration = Duration::from_secs(15);
 const QUIET_FOR: f64 = 20.0;
 /// How long a second press has to follow the first.
 const AGAIN_FOR: f64 = 4.0;
+/// How long a button (or what Enter does) has to have been there before a
+/// press counts as meant for it.
+const SETTLES: Duration = Duration::from_millis(400);
 /// How tall a request's command or reason may be before it scrolls, so its
 /// buttons stay in reach however long it is.
 const ASK_TEXT_MAX: i32 = 96;
@@ -375,8 +378,18 @@ pub struct Drawer {
     heard: Cell<f64>,
     /// You are moving with Tab, so Enter is the focused button's.
     tabbing: Cell<bool>,
-    /// What was pressed once and takes a second press, and when.
-    again: Cell<Option<f64>>,
+    /// A rebuild took the focused button away: Enter is nobody's until you
+    /// move again.
+    unfocused: Cell<bool>,
+    /// The profile whose reconnect was pressed once and takes a second press,
+    /// and when.
+    again: RefCell<Option<(String, f64)>>,
+    /// Keys that are down: holding one is one press.
+    down: RefCell<HashSet<gdk::Key>>,
+    /// Since when each button (and what Enter does) has been there.
+    since: RefCell<HashMap<String, Instant>>,
+    /// The buttons there are.
+    drawn: RefCell<HashSet<String>>,
     message: RefCell<Option<(String, bool)>>,
     message_timer: RefCell<Option<glib::SourceId>>,
     ask: gtk::Box,
@@ -491,7 +504,11 @@ impl Drawer {
             lost: Cell::new(None),
             heard: Cell::new(0.0),
             tabbing: Cell::new(false),
-            again: Cell::new(None),
+            unfocused: Cell::new(false),
+            again: RefCell::new(None),
+            down: RefCell::new(HashSet::new()),
+            since: RefCell::new(HashMap::new()),
+            drawn: RefCell::new(HashSet::new()),
             message: RefCell::new(None),
             message_timer: RefCell::new(None),
             ask,
@@ -552,7 +569,20 @@ impl Drawer {
                 };
                 d.key(key, mods)
             });
+            let w = Rc::downgrade(self);
+            keys.connect_key_released(move |_, key, _, _| {
+                if let Some(d) = w.upgrade() {
+                    d.down.borrow_mut().remove(&key.to_lower());
+                }
+            });
             self.window.add_controller(keys);
+            // A key let go of elsewhere is never heard of here.
+            let w = Rc::downgrade(self);
+            self.window.connect_is_active_notify(move |_| {
+                if let Some(d) = w.upgrade() {
+                    d.down.borrow_mut().clear();
+                }
+            });
         }
         let w = Rc::downgrade(self);
         glib::timeout_add_local(Duration::from_secs(1), move || {
@@ -589,7 +619,7 @@ impl Drawer {
                 }
             }
             Msg::Event(Event::Hide) => self.hide(),
-            Msg::Event(Event::Quit) => std::process::exit(0),
+            Msg::Event(Event::Quit) => self.quit(),
             Msg::Restyle => {
                 crate::linux::apply_styles();
                 // A broken config leaves the last one that worked.
@@ -662,7 +692,7 @@ impl Drawer {
     }
 
     fn flash(self: &Rc<Self>, text: String, error: bool) {
-        self.again.set(None);
+        self.again.borrow_mut().take();
         *self.message.borrow_mut() = Some((text, error));
         if let Some(id) = self.message_timer.borrow_mut().take() {
             id.remove();
@@ -746,6 +776,7 @@ impl Drawer {
             | gdk::Key::Left
             | gdk::Key::Right => {
                 self.tabbing.set(true);
+                self.unfocused.set(false);
                 return glib::Propagation::Proceed;
             }
             gdk::Key::Escape => {
@@ -753,6 +784,10 @@ impl Drawer {
                 return glib::Propagation::Stop;
             }
             _ => {}
+        }
+        // Held down it repeats, and acts once.
+        if !self.down.borrow_mut().insert(key.to_lower()) {
+            return glib::Propagation::Stop;
         }
         // Ctrl+R is not r.
         if mods.intersects(M::CONTROL_MASK | M::ALT_MASK | M::SUPER_MASK | M::META_MASK) {
@@ -770,12 +805,18 @@ impl Drawer {
                 if on_button {
                     return glib::Propagation::Proceed;
                 }
-                if live && let Some(a) = view::primary(&s) {
+                if live
+                    && !self.unfocused.get()
+                    && let Some(a) = view::primary(&s)
+                    && self.settled(&primary_name(&a))
+                {
                     self.send(a.request);
                 }
             }
             gdk::Key::n if live => {
-                if let Some(a) = s.asks.iter().find(|a| !a.accepted) {
+                if let Some(a) = s.asks.iter().find(|a| !a.accepted)
+                    && self.settled(&format!("ask:{}:no", a.id))
+                {
                     self.send(Request::Answer {
                         id: a.id,
                         connect: false,
@@ -799,16 +840,55 @@ impl Drawer {
         let Some((name, ask_first)) = view::reconnect_key(s) else {
             return;
         };
-        let now = tablet_core::now();
-        if ask_first && self.again.get().is_none_or(|at| now - at > AGAIN_FOR) {
-            self.flash(format!("Press r again to reconnect {name}"), false);
-            self.again.set(Some(now));
+        if ask_first && !self.pressed_again(&name, "Press r again") {
             return;
         }
-        self.again.set(None);
         self.send(Request::Reconnect {
             profile: Some(name),
         });
+    }
+
+    /// Whether reconnecting a tunnel that works was asked for twice. Asks for
+    /// the second time when not.
+    fn pressed_again(self: &Rc<Self>, name: &str, how: &str) -> bool {
+        let now = tablet_core::now();
+        let again = self.again.borrow_mut().take();
+        if again.is_some_and(|(n, at)| n == name && now - at <= AGAIN_FOR) {
+            return true;
+        }
+        self.flash(format!("{how} to reconnect {name}"), false);
+        *self.again.borrow_mut() = Some((name.to_string(), now));
+        false
+    }
+
+    /// The press before this one was so short ago that they are one.
+    fn just_pressed(&self, name: &str) -> bool {
+        self.again
+            .borrow()
+            .as_ref()
+            .is_some_and(|(n, at)| n == name && tablet_core::now() - at < SETTLES.as_secs_f64())
+    }
+
+    /// Exits: a restart, or an upgrade.
+    fn quit(&self) {
+        std::process::exit(0)
+    }
+
+    /// Notes what is on offer now. What was not a moment ago is not meant by
+    /// a press that was on its way when it came.
+    fn offer(&self, name: &str) {
+        self.since
+            .borrow_mut()
+            .entry(name.to_string())
+            .or_insert_with(Instant::now);
+    }
+
+    /// `name` has been on offer long enough to be what a press was for.
+    fn settled(&self, name: &str) -> bool {
+        self.since
+            .borrow()
+            .get(name)
+            .is_some_and(|at| at.elapsed() >= SETTLES)
     }
 
     fn check(self: &Rc<Self>, profile: Option<String>) {
@@ -869,7 +949,10 @@ impl Drawer {
                 .set(asked.unwrap_or(if broken { Tab::Doctor } else { Tab::Now }));
             self.built.borrow_mut().clear();
             self.tabbing.set(false);
-            self.again.set(None);
+            self.unfocused.set(false);
+            self.again.borrow_mut().take();
+            self.down.borrow_mut().clear();
+            self.since.borrow_mut().clear();
             // A minute with a hole in it is not a minute.
             let now = tablet_core::now();
             self.graphs.borrow_mut().retain(|_, t| now - t.at < 5.0);
@@ -958,6 +1041,13 @@ impl Drawer {
         };
         self.render_header(&s);
         self.render_notice();
+        let primary = view::primary(&s).map(|a| primary_name(&a));
+        self.since
+            .borrow_mut()
+            .retain(|n, _| !n.starts_with(PRIMARY) || Some(n) == primary.as_ref());
+        if let Some(n) = &primary {
+            self.offer(n);
+        }
         for (tab, b) in &self.tabs {
             let on = *tab == self.tab.get();
             if on {
@@ -986,6 +1076,7 @@ impl Drawer {
             .filter(|n| n.contains(':'));
         self.tickers.borrow_mut().clear();
         self.areas.borrow_mut().clear();
+        self.drawn.borrow_mut().clear();
         self.render_ask(&s);
         clear(&self.content);
         match self.tab.get() {
@@ -999,7 +1090,14 @@ impl Drawer {
             let same = named(&self.ask, &name).or_else(|| named(&self.content, &name));
             if same.is_none_or(|w| !w.grab_focus()) {
                 gtk::prelude::GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
+                self.unfocused.set(true);
             }
+        }
+        {
+            let drawn = self.drawn.borrow();
+            self.since
+                .borrow_mut()
+                .retain(|n, _| n.starts_with(PRIMARY) || drawn.contains(n));
         }
         self.tick();
     }
@@ -1092,6 +1190,7 @@ impl Drawer {
                 act: Act::Send(Request::Answer { id, connect: true }),
                 primary: true,
                 enabled: true,
+                confirm: false,
             },
         ));
         btns.append(&self.button(
@@ -1101,6 +1200,7 @@ impl Drawer {
                 act: Act::Send(Request::Answer { id, connect: false }),
                 primary: false,
                 enabled: true,
+                confirm: false,
             },
         ));
         c.append(&btns);
@@ -1131,11 +1231,22 @@ impl Drawer {
         if b.primary {
             w.add_css_class("primary");
         }
+        self.drawn.borrow_mut().insert(name.to_string());
+        self.offer(name);
         let me = Rc::downgrade(self);
         let act = b.act.clone();
+        let confirm = b.confirm;
+        let name = name.to_string();
         w.connect_clicked(move |w| {
             let Some(d) = me.upgrade() else { return };
+            // The second click of two, on what the first one brought here.
+            if !d.settled(&name) {
+                return;
+            }
             match &act {
+                // A double click is one press.
+                Act::Send(Request::Reconnect { profile: Some(p) })
+                    if confirm && (d.just_pressed(p) || !d.pressed_again(p, "Press again")) => {}
                 Act::Send(req) => d.send(req.clone()),
                 Act::Check(p) => d.check(Some(p.clone())),
                 Act::Copy(text) => {
@@ -1155,6 +1266,7 @@ impl Drawer {
                 act: Act::Send(req),
                 primary: false,
                 enabled: true,
+                confirm: false,
             },
         )
     }
@@ -1625,6 +1737,7 @@ impl Drawer {
                         act: Act::Check(p.name.clone()),
                         primary: false,
                         enabled: !checking,
+                        confirm: false,
                     },
                 ));
                 c.append(&btns);
@@ -1682,6 +1795,7 @@ impl Drawer {
                     act: Act::Send(Request::Repair),
                     primary: view::primary(s).is_none_or(|a| a.short != "accept"),
                     enabled: true,
+                    confirm: false,
                 },
             ));
         }
@@ -1751,6 +1865,16 @@ impl Drawer {
     }
 }
 
+/// The names under which what Enter does is on offer.
+const PRIMARY: &str = "primary:";
+
+fn primary_name(a: &view::Action) -> String {
+    format!(
+        "{PRIMARY}{}",
+        serde_json::to_string(&a.request).unwrap_or_default()
+    )
+}
+
 /// `/home/me/x` as `~/x`.
 fn tilde(p: &str) -> String {
     tablet_core::paths::tilde(std::path::Path::new(p))
@@ -1774,6 +1898,9 @@ fn signature(s: &Snapshot, tab: Tab) -> String {
                 }
             }
         }
+    }
+    for o in &mut s.others {
+        o.stats.clear();
     }
     format!("{tab:?}{}", serde_json::to_string(&s).unwrap_or_default())
 }

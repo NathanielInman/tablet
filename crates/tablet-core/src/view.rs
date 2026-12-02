@@ -9,11 +9,13 @@ use crate::text::span;
 /// How badly a profile wants attention; the lamp shows the most urgent.
 fn urgency(p: &ProfileView) -> u8 {
     match p.phase {
-        Phase::SignIn => 5,
-        Phase::Failed => 4,
-        Phase::Dropped => 3,
-        Phase::Stale => 2,
-        Phase::Starting | Phase::Reconnecting => 1,
+        Phase::SignIn => 6,
+        Phase::Failed => 5,
+        Phase::Dropped => 4,
+        Phase::Stale => 3,
+        Phase::Starting | Phase::Reconnecting => 2,
+        // The lamp is amber about it, so it is about this one.
+        Phase::Held if p.health.degraded() => 1,
         Phase::Held | Phase::Off => 0,
     }
 }
@@ -60,6 +62,8 @@ pub struct Button {
     pub primary: bool,
     /// Off while what it would do is under way.
     pub enabled: bool,
+    /// Takes a second press: it would end a tunnel that works.
+    pub confirm: bool,
 }
 
 /// What finishes a sign-in that has no web page: a username and password, a
@@ -67,7 +71,9 @@ pub struct Button {
 pub const SIGN_IN_BY_HAND: &str = "openvpn3 session-auth";
 
 /// A profile's buttons: its primary action first, what ends something last.
-/// `terminal`: there is one to open for a sign-in by hand.
+/// `terminal`: there is one to open for a sign-in by hand. A tunnel that is
+/// up has the same buttons in the same places whether it is stale or not: it
+/// may recover between two clicks.
 pub fn buttons(p: &ProfileView, primary: Option<&Action>, terminal: bool) -> Vec<Button> {
     let profile = Some(p.name.clone());
     let busy = p.busy.as_deref();
@@ -83,6 +89,7 @@ pub fn buttons(p: &ProfileView, primary: Option<&Action>, terminal: bool) -> Vec
             act,
             primary,
             enabled,
+            confirm: false,
         });
     };
     if let Some(a) = profile_action(p) {
@@ -98,6 +105,15 @@ pub fn buttons(p: &ProfileView, primary: Option<&Action>, terminal: bool) -> Vec
         }
         add("Copy command", Act::Copy(SIGN_IN_BY_HAND.into()), true);
     }
+    if p.phase == Phase::Held {
+        add(
+            "Reconnect",
+            Act::Send(Request::Reconnect {
+                profile: profile.clone(),
+            }),
+            !ending,
+        );
+    }
     if matches!(p.phase, Phase::Held | Phase::Stale) {
         let checking = busy == Some("checking");
         add(
@@ -108,15 +124,6 @@ pub fn buttons(p: &ProfileView, primary: Option<&Action>, terminal: bool) -> Vec
             },
             Act::Check(p.name.clone()),
             !checking,
-        );
-    }
-    if p.phase == Phase::Held {
-        add(
-            "Reconnect",
-            Act::Send(Request::Reconnect {
-                profile: profile.clone(),
-            }),
-            !ending,
         );
     }
     let disconnect = Act::Send(Request::Disconnect {
@@ -146,6 +153,9 @@ pub fn buttons(p: &ProfileView, primary: Option<&Action>, terminal: bool) -> Vec
             add("Dismiss", Act::Send(Request::Ack { profile }), true);
         }
         Phase::Off => {}
+    }
+    for b in &mut out {
+        b.confirm = p.phase == Phase::Held && matches!(b.act, Act::Send(Request::Reconnect { .. }));
     }
     out
 }
@@ -409,6 +419,40 @@ mod tests {
             p.busy = Some("disconnecting".into());
             assert!(!ends(&p));
         }
+    }
+
+    #[test]
+    fn a_tunnel_that_recovers_keeps_its_buttons_where_they_were() {
+        let acts = |phase| -> Vec<(Act, bool)> {
+            buttons(&profile("work", phase), None, true)
+                .into_iter()
+                .map(|b| (b.act, b.confirm))
+                .collect()
+        };
+        let (held, stale) = (acts(Phase::Held), acts(Phase::Stale));
+        let what = |v: &[(Act, bool)]| v.iter().map(|x| x.0.clone()).collect::<Vec<_>>();
+        assert_eq!(what(&held), what(&stale));
+        // And ending one that works takes two presses.
+        assert!(held[0].1, "{held:?}");
+        assert!(!stale.iter().any(|x| x.1));
+    }
+
+    #[test]
+    fn the_chip_and_the_subject_are_about_the_same_profile() {
+        let mut work = profile("work", Phase::Held);
+        work.default = true;
+        work.health = crate::checks::Health::Good;
+        let mut lab = profile("lab", Phase::Held);
+        lab.health = crate::checks::Health::Failing;
+        let mut s = snap(vec![profile("eu", Phase::Off), work, lab]);
+        assert_eq!(crate::bar::lamp(&s), ("degraded", "probes"));
+        assert_eq!(subject(&s).unwrap().name, "lab");
+        // With nothing wrong, the default one of those that are held.
+        s.profiles[2].health = crate::checks::Health::Good;
+        s.profiles.swap(1, 2);
+        assert_eq!(subject(&s).unwrap().name, "work");
+        s.profiles[2].default = false;
+        assert_eq!(subject(&s).unwrap().name, "lab", "else the first");
     }
 
     #[test]
