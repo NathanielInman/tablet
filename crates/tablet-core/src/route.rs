@@ -34,27 +34,65 @@ pub fn host_of(s: &str) -> String {
     s.trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// The zone everything is under.
+pub const ROOT: &str = "~.";
+
 /// A zone as a bare domain: `~corp.example.com.` and `*.corp.example.com`
-/// are `corp.example.com`.
+/// are `corp.example.com`. `~.`, `.` and `*` are all [`ROOT`].
 pub fn bare(zone: &str) -> String {
-    zone.trim()
+    let z = zone.trim();
+    let domain = z
         .trim_start_matches('~')
         .trim_start_matches("*.")
         .trim_matches('.')
-        .to_ascii_lowercase()
+        .to_ascii_lowercase();
+    match domain.as_str() {
+        "" | "*" if !z.is_empty() => ROOT.into(),
+        _ => domain,
+    }
 }
 
 /// `host` is `zone` or under it.
 pub fn under(host: &str, zone: &str) -> bool {
     let zone = bare(zone);
-    !zone.is_empty() && (host == zone || host.ends_with(&format!(".{zone}")))
+    zone == ROOT || (!zone.is_empty() && (host == zone || host.ends_with(&format!(".{zone}"))))
+}
+
+/// How much a zone says: the longer, the more. The root says least.
+fn weight(zone: &str) -> usize {
+    if zone == ROOT { 1 } else { zone.len() + 1 }
+}
+
+/// Reads an `outside` host: a name, or `*.suffix`. An error when it could
+/// never match anything.
+pub fn parse_outside(pattern: &str) -> Result<(bool, String), String> {
+    let p = pattern.trim().to_ascii_lowercase();
+    let (under, name) = match p.strip_prefix("*.") {
+        Some(suffix) => (true, suffix),
+        None => (false, p.as_str()),
+    };
+    let name = name.trim_matches('.');
+    if name.is_empty() {
+        return Err("it is empty".into());
+    }
+    if !name.is_ascii() {
+        return Err("write an international name in its xn-- form".into());
+    }
+    if name
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '/' | '*' | '@' | '?'))
+        || (name.contains(':') && name.parse::<std::net::Ipv6Addr>().is_err())
+    {
+        return Err("a host name or *.suffix, not a URL, a path or a port".into());
+    }
+    Ok((under, name.to_string()))
 }
 
 fn matches_outside(host: &str, pattern: &str) -> bool {
-    let p = pattern.trim().to_ascii_lowercase();
-    match p.strip_prefix("*.") {
-        Some(suffix) => host.ends_with(&format!(".{suffix}")),
-        None => host == p.trim_end_matches('.'),
+    match parse_outside(pattern) {
+        Ok((true, suffix)) => host.ends_with(&format!(".{suffix}")),
+        Ok((false, name)) => host == name,
+        Err(_) => false,
     }
 }
 
@@ -78,11 +116,11 @@ pub fn why(cfg: &Config, target: &str) -> Route {
             .iter()
             .filter(|z| under(&host, z))
             .map(|z| bare(z))
-            .max_by_key(|z| z.len())
+            .max_by_key(|z| weight(z))
         else {
             continue;
         };
-        if z.len() > zone.len() {
+        if zone.is_empty() || weight(&z) > weight(&zone) {
             zone = z;
             best = vec![p.name.clone()];
         } else if z == zone {
@@ -174,6 +212,55 @@ zones = ["lab.corp.example.com"]
         assert_eq!(why(&c, "github.com"), Route::Unknown);
         assert_eq!(why(&c, "notcorp.example.com"), Route::Unknown);
         assert!(!under("x.com", ""));
+    }
+
+    #[test]
+    fn everything_through_one_profile() {
+        let c = Config::parse(
+            r#"
+[[profile]]
+name = "all"
+ovpn = "~/all.ovpn"
+zones = ["~."]
+
+[[profile.outside]]
+host = "*.pub.corp.example.com."
+note = "public"
+
+[[profile]]
+name = "work"
+ovpn = "~/work.ovpn"
+zones = ["corp.example.com"]
+"#,
+        )
+        .unwrap();
+        for z in ["~.", ".", "~", "*", "*."] {
+            assert_eq!(bare(z), ROOT, "{z}");
+        }
+        assert_eq!(bare(" "), "");
+        assert_eq!(
+            why(&c, "www.example.net"),
+            Route::Through {
+                profiles: vec!["all".into()],
+                zone: ROOT.into()
+            }
+        );
+        // Any zone says more than everything does.
+        assert_eq!(
+            why(&c, "wiki.corp.example.com"),
+            Route::Through {
+                profiles: vec!["work".into()],
+                zone: "corp.example.com".into()
+            }
+        );
+        // The dot at the end of `outside` is no part of the name.
+        assert_eq!(
+            why(&c, "a.pub.corp.example.com"),
+            Route::Through {
+                profiles: vec!["work".into()],
+                zone: "corp.example.com".into()
+            }
+        );
     }
 
     #[test]

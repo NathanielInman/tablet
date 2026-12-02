@@ -97,20 +97,26 @@ a waiting request, connect, reconnect what is in trouble, open a sign-in
 page) and never ends a tunnel that works, <kbd>r</kbd> reconnects (twice for
 a tunnel that works), <kbd>k</kbd> checks now,
 <kbd>1</kbd> to <kbd>4</kbd> switch tabs, and <kbd>Esc</kbd> or a click
-outside closes it (on Hyprland the click still lands where you aimed it).
+outside closes it (on Hyprland 0.55 or newer with its Lua config, the click
+still lands where you aimed it). A key that is held down counts once, and a
+button that has only just appeared ignores the click that was already on its
+way. Reconnecting a tunnel that works takes a second press on the button too.
 
 ## Install
 
-Tablet is at 0.1. It runs on Linux with Wayland and drives
+Tablet is at 0.2. It runs on Linux with Wayland and drives
 [openvpn3-linux](https://github.com/OpenVPN/openvpn3-linux) (the client for
 OpenVPN's Access Server and CloudConnexa; on Arch it is the `openvpn3` AUR
 package). Under Hyprland the drawer opens at the icon you clicked; under sway
-and niri it opens on the monitor you clicked. There are no packages or
-releases yet; build it from source with Rust 1.92 or newer:
+and niri it opens on the monitor you clicked. The
+[releases](https://github.com/NathanielInman/tablet/releases) have binaries
+for x86_64 and aarch64 Linux, built on Ubuntu 24.04 (the drawer needs
+gtk4-layer-shell). To build it from source, with Rust 1.92 or newer:
 
 ```sh
-# Arch: Rust (or rustup) and the drawer's libraries
-sudo pacman -S --needed rust gtk4 gtk4-layer-shell
+# Arch: a compiler and pkgconf (base-devel), git, Rust (or rustup) and the
+# drawer's libraries
+sudo pacman -S --needed base-devel git rust gtk4 gtk4-layer-shell
 
 git clone https://github.com/NathanielInman/tablet
 cd tablet
@@ -168,8 +174,9 @@ disconnects anything. A right-click opens it on the Checks tab and a
 middle-click checks now. The module's classes are the lamp's state: `off`,
 `held` (a probe answered through it), `unchecked` (connected, with nothing to
 prove it works), `degraded` (connected, but some probes fail, or answer
-without going through the tunnel, or the DNS is missing something, or there
-is no network; or the config is broken), `connecting`, `signin`, `asking`,
+without going through the tunnel, or it has no interface, or the DNS is
+missing something, or there is no network; or the config is broken),
+`connecting`, `signin`, `asking`,
 `stale`, `failed`, `dropped`, `broken` (openvpn3 cannot start) and `offline`
 (no daemon), plus `pulse` while it waits on something:
 
@@ -195,8 +202,8 @@ default one: the one with `default = true`, else the first.
 **Zones** are the domains whose names only the VPN's own resolvers know.
 Connect once and `resolvectl status` lists them with the resolvers under the
 tunnel's interface; a `~` in front marks a routing-only domain (looked up
-there, never added to a short name), and is not needed here. `tablet why`
-goes by them too. **Probes** are what makes the lamp frost: without one,
+there, never added to a short name), and is not needed here. A tunnel for
+everything has the zone `~.`. `tablet why` goes by them too. **Probes** are what makes the lamp frost: without one,
 connected is all that is known.
 
 ```toml
@@ -232,15 +239,16 @@ you start by hand with `openvpn3 session-start --config ~/work.ovpn` shows
 up as `work` too. Sessions no profile claims are listed apart.
 
 The config is reread within a moment of saving it. A mistake (an unknown
-key, a probe that is not `host:port`, a resolver that is not an IP address)
-changes nothing: the last config that worked stays in place, and the drawer
+key, a probe that is not `host:port`, a resolver that is not an IP address,
+two profiles with one `.ovpn`) changes nothing: the last config that worked stays in place, and the drawer
 and `tablet doctor` say what is wrong.
 
 ## For agents
 
 Commands with an exit status an agent can act on (75: the VPN, or this
 machine's network, is the problem; 0: it is not; 1: something else, such as
-a profile that does not exist):
+a profile that does not exist; 2: a command line that makes no sense, so
+nothing ran):
 
 ```sh
 tablet why https://grafana.corp.example.com/d/abc
@@ -330,7 +338,8 @@ does.
 
 Sign-in URLs carry one-time tokens, so the daemon keeps them to itself: they
 are in no log, no history and no `tablet status --json`. The server's name
-and address show nowhere unless `drawer.addresses` is on.
+and address show nowhere unless `drawer.addresses` is on, and are in no log
+and no history even then.
 
 ## License
 

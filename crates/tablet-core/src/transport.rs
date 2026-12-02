@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, anyhow};
 use std::io::BufReader;
 #[cfg(windows)]
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -43,6 +43,11 @@ fn open(path: &std::path::Path) -> Result<Stream> {
 
 #[cfg(windows)]
 fn open(path: &std::path::Path) -> Result<Stream> {
+    // A port file nobody stands behind: any program may have taken the port
+    // since, and would get the token.
+    if !locked() {
+        return Err(anyhow!("no daemon is running"));
+    }
     let text = std::fs::read_to_string(path)?;
     let (port, token) = parse_port_file(&text).ok_or_else(|| anyhow!("bad port file"))?;
     let mut s = Stream::connect(("127.0.0.1", port))?;
@@ -113,14 +118,47 @@ impl Guard {
         }
         #[cfg(windows)]
         {
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_err() {
+            // Anyone may connect: no more than a line, and not for long.
+            let stream = reader.get_ref();
+            if stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .is_err()
+            {
                 return false;
             }
-            line.trim_end()
-                .strip_prefix("AUTH ")
-                .is_some_and(|t| t == self.token)
+            let line = read_line(reader);
+            let _ = reader.get_ref().set_read_timeout(None);
+            matches!(line, Ok(Some(l)) if l.strip_prefix("AUTH ").is_some_and(|t| t == self.token))
         }
+    }
+}
+
+/// A daemon holds the lock, whether or not anybody can reach it.
+pub fn locked() -> bool {
+    std::fs::File::open(crate::paths::lock_path())
+        .is_ok_and(|f| matches!(f.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+/// Tells one socket from another at the same path. `None` when there is
+/// none.
+pub fn socket_id() -> Option<(u64, u64)> {
+    let m = std::fs::symlink_metadata(endpoint()).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        Some((0, 0))
+    }
+}
+
+/// The daemon is leaving: on Windows its port may be anybody's next.
+pub fn leave() {
+    if cfg!(windows) {
+        let _ = std::fs::remove_file(endpoint());
     }
 }
 

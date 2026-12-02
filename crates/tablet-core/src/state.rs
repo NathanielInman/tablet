@@ -43,6 +43,11 @@ const STOPPING_FOR: f64 = 15.0;
 /// How long after `session-start` is done its session may take to show up.
 const SHOWS_UP: f64 = 10.0;
 
+/// How much of a request's requester, and of its reason, command and
+/// directory, is kept.
+const REQUESTER_MAX: usize = 60;
+const REQUEST_MAX: usize = 4000;
+
 /// A `session-start` with no session to show for it yet.
 #[derive(Debug, Clone, PartialEq)]
 struct Start {
@@ -76,19 +81,34 @@ struct Track {
     start: Option<Start>,
     /// Why the last connect failed before it had a session.
     start_error: Option<String>,
-    /// Sessions the profile had when the connect began: none of them is
-    /// the new one (a Reconnect is still ending them).
+    /// Sessions the profile had when the connect began, and what cancelled
+    /// ones left behind: none of them is the new one, and all of them are
+    /// being ended.
     before: Vec<String>,
+    /// Since when some of those are still there with no connect under way.
+    lingering: Option<f64>,
+    /// One of them counts again: it would not go.
+    back: bool,
     /// You asked to disconnect, at this time: an ending session is expected.
     stopping: Option<f64>,
     /// A cancelled start may still leave a session behind, until this time
     /// and besides these.
     strays: Option<(f64, Vec<String>)>,
     checks: Option<Report>,
-    /// Checks in a row in which every probe failed.
+    /// Checks in a row in which no probe answered through the tunnel.
     fails: u32,
     checking: bool,
+    /// Goes up with every connection: what was checked of an earlier one
+    /// proves nothing about this one.
+    epoch: u64,
     silence: Silence,
+}
+
+/// What a check is of, for [`Model::checked`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Checking {
+    path: Option<String>,
+    epoch: u64,
 }
 
 #[derive(Debug, Default)]
@@ -108,6 +128,9 @@ pub struct Model {
     scanned: u64,
     /// Sessions openvpn3 lists that nobody could read yet.
     unread: bool,
+    /// The last scan did not work (or there was none yet): nobody knows
+    /// which sessions there are.
+    unscanned: bool,
     tracks: BTreeMap<String, Track>,
     asks: Vec<Ask>,
     next_ask: u64,
@@ -120,6 +143,11 @@ pub struct Model {
     /// eight hours of reconnecting.
     offset: f64,
     red: Vec<Red>,
+    /// The red profiles the config does not have (a typo in it, a file that
+    /// is being replaced), for when it has them again.
+    parked: BTreeMap<String, Red>,
+    /// This machine has no way out, so silence is nobody's fault.
+    offline: bool,
     bar_line: String,
     pub snap: Snapshot,
 }
@@ -135,20 +163,22 @@ impl Model {
             cfg,
             cfg_error,
             history,
+            unscanned: true,
             ..Default::default()
         };
+        m.parked = red
+            .iter()
+            .filter(|r| matches!(r.phase, Phase::Failed | Phase::Dropped))
+            .map(|r| (r.profile.clone(), r.clone()))
+            .collect();
         m.sync_tracks();
-        for r in &red {
-            if let Some(t) = m.tracks.get_mut(&r.profile)
-                && matches!(r.phase, Phase::Failed | Phase::Dropped)
-            {
-                t.phase = r.phase;
-                t.since = r.since;
-                t.reason = Some(r.reason.clone()).filter(|x| !x.is_empty());
-            }
-        }
         m.red = red;
         m
+    }
+
+    /// This machine has (or lost) its way out.
+    pub fn set_offline(&mut self, offline: bool) {
+        self.offline = offline;
     }
 
     /// Unix seconds minus the clock the model is given.
@@ -162,9 +192,22 @@ impl Model {
 
     fn sync_tracks(&mut self) {
         let names: Vec<String> = self.cfg.profiles.iter().map(|p| p.name.clone()).collect();
+        for (name, t) in &self.tracks {
+            if !names.contains(name) && matches!(t.phase, Phase::Failed | Phase::Dropped) {
+                self.parked.insert(name.clone(), red_of(name, t));
+            }
+        }
         self.tracks.retain(|k, _| names.contains(k));
         for n in names {
-            self.tracks.entry(n).or_default();
+            let parked = self.parked.remove(&n);
+            self.tracks.entry(n).or_insert_with(|| {
+                parked.map_or_else(Track::default, |r| Track {
+                    phase: r.phase,
+                    since: r.since,
+                    reason: Some(r.reason).filter(|x| !x.is_empty()),
+                    ..Default::default()
+                })
+            });
         }
     }
 
@@ -173,6 +216,19 @@ impl Model {
     pub fn reload(&mut self, cfg: Config, claims: &BTreeMap<String, Option<String>>) -> bool {
         if self.cfg == cfg && self.cfg_error.is_none() {
             return false;
+        }
+        // Checks of other probes say nothing about the ones there are now.
+        for p in &cfg.profiles {
+            if let Some(t) = self.tracks.get_mut(&p.name)
+                && self
+                    .cfg
+                    .profile(&p.name)
+                    .is_some_and(|old| old.probes != p.probes)
+            {
+                t.fails = 0;
+                t.checks = None;
+                t.epoch += 1;
+            }
         }
         self.cfg = cfg;
         self.cfg_error = None;
@@ -212,6 +268,7 @@ impl Model {
             return;
         }
         self.scanned = read;
+        self.unscanned = false;
         self.openvpn3 = scan.is_some();
         let scan = scan.unwrap_or_default();
         let gone: Vec<String> = self
@@ -285,9 +342,19 @@ impl Model {
         self.sessions.contains_key(path)
     }
 
+    /// Some scan has worked: what is not known is not there.
+    pub fn known_at_all(&self) -> bool {
+        self.scanned > 0
+    }
+
+    /// A scan did not work. What is known stays, and it is worth another.
+    pub fn scan_failed(&mut self) {
+        self.unscanned = true;
+    }
+
     /// openvpn3 has sessions, known or not, so it is worth reading.
     pub fn watching(&self) -> bool {
-        self.unread || !self.sessions.is_empty()
+        self.unread || self.unscanned || !self.sessions.is_empty()
     }
 
     /// The session that counts: one that is connected, else the newest.
@@ -338,8 +405,14 @@ impl Model {
         t.start_error = None;
         t.stopping = None;
         t.fails = 0;
+        t.epoch += 1;
         t.silence.reset();
         Ok(id)
+    }
+
+    /// Some profile's connect is under way.
+    pub fn any_start(&self) -> bool {
+        self.tracks.values().any(|t| t.start.is_some())
     }
 
     /// This connect is the one under way and nobody cancelled it.
@@ -409,6 +482,9 @@ impl Model {
     pub fn refused(&mut self, profile: &str) {
         if let Some(t) = self.tracks.get_mut(profile) {
             t.stopping = None;
+            // It is still there, so it is what counts.
+            t.back = !t.before.is_empty();
+            t.before.clear();
         }
     }
 
@@ -426,37 +502,65 @@ impl Model {
         if !matches!(self.phase(profile), Phase::Failed | Phase::Dropped) {
             return None;
         }
-        let dead = self.paths_of(profile);
+        // Never one that is up: dismissing ends nothing that works.
+        let dead: Vec<String> = self
+            .sessions
+            .values()
+            .filter(|s| s.profile.as_deref() == Some(profile))
+            .filter(|s| s.status.kind() != Kind::Connected)
+            .map(|s| s.path.clone())
+            .collect();
         let t = self.tracks.get_mut(profile)?;
         t.start = None;
         t.start_error = None;
+        t.back = !t.before.is_empty();
+        t.before.retain(|b| dead.contains(b));
         t.stopping = (!dead.is_empty()).then_some(now);
         t.phase = Phase::Off;
         t.reason = None;
         Some(dead)
     }
 
-    /// A check begins; returns the session it is of.
-    pub fn checking(&mut self, profile: &str) -> Option<String> {
-        let t = self.tracks.get_mut(profile)?;
+    /// A check begins; returns what it is of.
+    pub fn checking(&mut self, profile: &str) -> Checking {
+        let Some(t) = self.tracks.get_mut(profile) else {
+            return Checking::default();
+        };
         t.checking = true;
-        t.path.clone()
+        Checking {
+            path: t.path.clone(),
+            epoch: t.epoch,
+        }
     }
 
-    /// A check of `session` finished. One of a session that is gone, or of
-    /// one that is reconnecting, proves nothing.
-    pub fn checked(&mut self, profile: &str, session: Option<&str>, r: Report) {
+    /// What a check that begins now would be of.
+    pub fn check_of(&self, profile: &str) -> Checking {
+        self.tracks
+            .get(profile)
+            .map(|t| Checking {
+                path: t.path.clone(),
+                epoch: t.epoch,
+            })
+            .unwrap_or_default()
+    }
+
+    /// A check finished. One of a session that is gone, or of a connection
+    /// before this one, proves nothing.
+    pub fn checked(&mut self, profile: &str, of: &Checking, r: Report) {
+        let current = self.check_of(profile) == *of;
         let Some(t) = self.tracks.get_mut(profile) else {
             return;
         };
         t.checking = false;
-        if t.path.as_deref() != session || !matches!(t.phase, Phase::Held | Phase::Stale) {
+        if !current || !matches!(t.phase, Phase::Held | Phase::Stale) {
             return;
         }
         match r.health() {
             Health::Failing => t.fails += 1,
             // Not the tunnel's fault, and no proof of it either.
-            Health::Offline | Health::Unchecked => {}
+            Health::Offline => {}
+            Health::Dns if !r.probes.is_empty() && !r.answered() => {}
+            Health::Unchecked if !r.probes.is_empty() && !r.answered() => {}
             _ => t.fails = 0,
         }
         t.checks = Some(r);
@@ -506,8 +610,13 @@ impl Model {
         }
         self.next_ask += 1;
         a.id = self.next_ask;
-        for text in [&mut a.reason, &mut a.command, &mut a.cwd, &mut a.requester] {
-            *text = crate::text::clean(text);
+        for (text, max) in [
+            (&mut a.reason, REQUEST_MAX),
+            (&mut a.command, REQUEST_MAX),
+            (&mut a.cwd, REQUEST_MAX),
+            (&mut a.requester, REQUESTER_MAX),
+        ] {
+            *text = crate::text::clip(&crate::text::clean(text), max);
         }
         // Connected, only not checked yet: there is nothing to say yes to.
         a.accepted = self.phase(&a.profile) == Phase::Held;
@@ -570,42 +679,48 @@ impl Model {
             let owned = self.paths_of(&p.name);
             let before = {
                 let t = self.tracks.entry(p.name.clone()).or_default();
+                // What a cancelled start left behind is ended, not shown: no
+                // later start begins until none can turn up any more, so it
+                // is never that one's.
+                if let Some((until, known)) = &mut t.strays {
+                    for path in owned.iter().filter(|o| !known.contains(o)) {
+                        effects.push(Effect::End(path.clone()));
+                        t.before.push(path.clone());
+                    }
+                    known.extend(t.before.iter().cloned());
+                    if now >= *until {
+                        t.strays = None;
+                    }
+                }
+                if t.stopping.is_some_and(|at| now - at > STOPPING_FOR) {
+                    t.stopping = None;
+                }
                 t.before.retain(|b| owned.contains(b));
+                // One that will not go is there, whatever was asked of it.
+                if t.before.is_empty() || t.start.is_some() || t.stopping.is_some() {
+                    t.lingering = None;
+                } else if now - *t.lingering.get_or_insert(now) > STOPPING_FOR {
+                    t.before.clear();
+                    t.lingering = None;
+                    t.back = true;
+                }
                 t.before.clone()
             };
             let session = self.session_of(p, &before).cloned();
-            // What a cancelled start left behind is ended, not shown.
-            let t = self.tracks.entry(p.name.clone()).or_default();
-            if let Some((until, known)) = &mut t.strays {
-                if t.start.is_none() {
-                    for path in owned.iter().filter(|o| !known.contains(o)) {
-                        effects.push(Effect::End(path.clone()));
-                    }
-                    known.extend(
-                        owned
-                            .iter()
-                            .filter(|o| !known.contains(o))
-                            .cloned()
-                            .collect::<Vec<_>>(),
-                    );
-                }
-                if now >= *until {
-                    t.strays = None;
-                }
-            }
-            if t.stopping.is_some_and(|at| now - at > STOPPING_FOR) {
-                t.stopping = None;
-            }
+            // What is said about it, and kept, never has the server's name.
+            let said = session.as_ref().map(Session::nameless);
             let silence_limit = self.cfg.checks.silence as f64;
             let grace = self.cfg.checks.grace as f64;
             let start_timeout = self.cfg.openvpn3.start_timeout as f64 + 10.0;
             let wall = now + self.offset;
             let t = self.tracks.entry(p.name.clone()).or_default();
+            let back = t.back;
             // A different session than last time starts from scratch.
             let mut replaced = false;
             if let Some(s) = &session {
                 if t.path.as_deref() != Some(&s.path) {
                     replaced = true;
+                    t.epoch += 1;
                     t.path = Some(s.path.clone());
                     t.connected_at = None;
                     t.trying_since = None;
@@ -625,6 +740,7 @@ impl Model {
                 if s.status.kind() != Kind::Connected {
                     // What was checked before it went away proves nothing
                     // once it is back.
+                    t.epoch += 1;
                     t.fails = 0;
                     t.checks = None;
                     t.silence.reset();
@@ -632,7 +748,7 @@ impl Model {
             }
             let (phase, reason) = derive(
                 t,
-                session.as_ref(),
+                said.as_ref(),
                 replaced,
                 now,
                 &Limits {
@@ -640,6 +756,7 @@ impl Model {
                     silence: silence_limit,
                     start: start_timeout,
                     manager: self.openvpn3,
+                    offline: self.offline,
                 },
             );
 
@@ -653,13 +770,14 @@ impl Model {
                     if kind == Kind::Connected && t.connected_at.is_none() {
                         // Seen connected for the first time: if Tablet was
                         // just started, the session's age is the best guess.
-                        t.connected_at =
-                            Some(if (!t.seen || t.phase == Phase::Off) && s.created > 0.0 {
-                                s.created
-                            } else {
-                                wall
-                            });
+                        let was_there = !t.seen || t.back || t.phase == Phase::Off;
+                        t.connected_at = Some(if was_there && s.created > 0.0 {
+                            s.created
+                        } else {
+                            wall
+                        });
                     }
+                    t.back = false;
                     // The session a start was for is here.
                     if t.start.take().is_some() || kind == Kind::Connected {
                         t.start_error = None;
@@ -681,7 +799,9 @@ impl Model {
             }
 
             if phase != t.phase {
+                // One that would not go never went: no news.
                 if t.seen
+                    && !back
                     && let Some(e) = history_for(&p.name, t.phase, phase, reason.as_deref(), wall)
                 {
                     effects.push(Effect::History(e.clone()));
@@ -696,7 +816,8 @@ impl Model {
             if phase == Phase::Failed && t.start.take().is_some() {
                 t.start_error = reason.clone();
             }
-            t.seen = true;
+            // Until something was read, there is nothing to have seen.
+            t.seen |= self.scanned > 0;
             t.reason = reason.clone();
 
             let busy = if t.checking {
@@ -713,9 +834,11 @@ impl Model {
                 _ => Health::Unchecked,
             };
             let usable = phase == Phase::Held
-                && match health {
-                    Health::Unchecked => p.probes.is_empty() || t.checks.is_some(),
-                    Health::Failing | Health::Offline => false,
+                && match (health, &t.checks) {
+                    (Health::Unchecked, checks) => p.probes.is_empty() || checks.is_some(),
+                    (Health::Failing | Health::Offline, _) => false,
+                    (_, Some(r)) if r.no_device.is_some() => false,
+                    (Health::Dns, Some(r)) => r.probes.is_empty() || r.answered(),
                     _ => true,
                 };
             views.push(ProfileView {
@@ -781,21 +904,18 @@ impl Model {
             doctor: self.doctor.clone(),
             history: self.history[keep..].iter().rev().cloned().collect(),
             openvpn3: self.openvpn3,
+            unknown: !self.known_at_all(),
             config_error: self.cfg_error.clone(),
         };
         if self.history.len() > HISTORY_SHOWN * 4 {
             self.history.drain(..self.history.len() - HISTORY_SHOWN);
         }
-        let red: Vec<Red> = snap
-            .profiles
+        let red: Vec<Red> = self
+            .tracks
             .iter()
-            .filter(|p| matches!(p.phase, Phase::Failed | Phase::Dropped))
-            .map(|p| Red {
-                profile: p.name.clone(),
-                phase: p.phase,
-                since: p.since,
-                reason: p.reason.clone().unwrap_or_default(),
-            })
+            .filter(|(_, t)| matches!(t.phase, Phase::Failed | Phase::Dropped))
+            .map(|(name, t)| red_of(name, t))
+            .chain(self.parked.values().cloned())
             .collect();
         if red != self.red {
             self.red = red.clone();
@@ -815,12 +935,23 @@ impl Model {
     }
 }
 
+fn red_of(name: &str, t: &Track) -> Red {
+    Red {
+        profile: name.to_string(),
+        phase: t.phase,
+        since: t.since,
+        reason: t.reason.clone().unwrap_or_default(),
+    }
+}
+
 struct Limits {
     grace: f64,
     silence: f64,
     start: f64,
     /// openvpn3's session manager is running.
     manager: bool,
+    /// This machine has no way out.
+    offline: bool,
 }
 
 /// A profile's phase and why, from its session and memory. `replaced`: the
@@ -887,7 +1018,9 @@ fn derive(
     }
     let was_up = t.connected_at.is_some();
     // The session it is red about, so the reason it has is the one to keep.
-    let red = t.phase == Phase::Failed && !replaced;
+    // One that was there before the daemon that remembers it as red is.
+    let known = !replaced || (!t.seen && s.created > 0.0 && s.created <= t.since);
+    let red = t.phase == Phase::Failed && known;
     match kind {
         Kind::Connected => {
             if t.fails >= 2 {
@@ -907,6 +1040,7 @@ fn derive(
             if let Some(quiet) = t.silence.silent_for(now)
                 && limits.silence > 0.0
                 && quiet >= limits.silence
+                && !limits.offline
             {
                 return (
                     Phase::Stale,
@@ -945,6 +1079,10 @@ fn derive(
             let waited = now - t.trying_since.unwrap_or(now);
             let reconnecting = was_up || kind == Kind::Reconnecting;
             let late = limits.grace > 0.0 && waited > limits.grace;
+            // Dismissed: it is on its way out.
+            if late && t.stopping.is_some() {
+                return (Phase::Off, None);
+            }
             if late || red {
                 let doing = if reconnecting {
                     "reconnecting"
@@ -1082,13 +1220,23 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
             ok,
             ms: 30,
             error: (!ok).then(|| "timed out".into()),
-            via: None,
+            ..Default::default()
         };
         Report {
             at: 0.0,
+            device: "tun0".into(),
             probes: vec![p("git.corp.example.com:22"), p("wiki.corp.example.com")],
             ..Default::default()
         }
+    }
+
+    /// A check of the session at `path` that began just now finished.
+    fn checked(m: &mut Model, path: &str, r: Report) {
+        let of = Checking {
+            path: Some(path.into()),
+            ..m.check_of("work")
+        };
+        m.checked("work", &of, r);
     }
 
     #[test]
@@ -1108,6 +1256,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     #[test]
     fn a_click_connects_through_sign_in() {
         let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
         m.refresh(0.0);
         assert_eq!(phase(&m), Phase::Off);
         begin(&mut m, 1.0);
@@ -1150,7 +1299,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         assert!(e.contains(&Effect::Check("work".into())));
         assert_eq!(m.snap.profile("work").unwrap().connected_at, Some(20.0));
         assert_eq!(m.snap.lamp, "unchecked");
-        m.checked("work", Some("/s/1"), report(true));
+        checked(&mut m, "/s/1", report(true));
         m.refresh(24.0);
         assert_eq!(m.snap.lamp, "held");
     }
@@ -1229,6 +1378,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     #[test]
     fn reads_apply_in_the_order_they_began() {
         let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
         m.refresh(0.0);
         // A slow scan that began before the session existed.
         let slow = m.begin_read();
@@ -1324,6 +1474,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         // The session from Nov 11: CONN_CONNECTING with AUTH_FAILED = 1,
         // for a day, while the old lamp said connected.
         let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
         m.refresh(0.0);
         let mut s = session("/s/1", minor::CONN_CONNECTING, 0.0);
         s.stats.insert("AUTH_FAILED".into(), 1);
@@ -1428,6 +1579,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     #[test]
     fn a_new_session_that_fails_at_once_is_failed() {
         let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
         m.refresh(0.0);
         begin(&mut m, 1.0);
         sessions(
@@ -1442,6 +1594,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     #[test]
     fn one_start_at_a_time() {
         let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
         m.refresh(0.0);
         let id = m.begin_start("work", true, 1.0).unwrap();
         assert!(m.begin_start("work", true, 1.0).is_err());
@@ -1456,6 +1609,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     #[test]
     fn a_cancelled_start_stays_cancelled() {
         let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
         m.refresh(0.0);
         let id = begin(&mut m, 1.0);
         m.refresh(1.0);
@@ -1486,6 +1640,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     #[test]
     fn a_session_started_by_hand_long_after_a_cancel_is_kept() {
         let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
         m.refresh(0.0);
         begin(&mut m, 1.0);
         m.stopping("work", 1.5);
@@ -1503,6 +1658,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     #[test]
     fn a_start_with_nothing_to_show_fails() {
         let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
         m.refresh(0.0);
         let id = begin(&mut m, 1.0);
         m.start_exited("work", id, 3.0);
@@ -1514,6 +1670,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         assert!(m.begin_start("work", false, 15.0).is_ok());
         // Past the CLI's own time limit too.
         let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
         m.refresh(0.0);
         begin(&mut m, 1.0);
         m.refresh(400.0);
@@ -1524,6 +1681,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     #[test]
     fn a_connect_that_cannot_begin_says_why() {
         let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
         m.refresh(0.0);
         m.cannot_start("work", "~/work.ovpn does not exist".into());
         m.refresh(1.0);
@@ -1692,6 +1850,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     fn a_refused_sign_in_keeps_its_reason_to_the_end() {
         // What openvpn3 really does: refused, then the session is removed.
         let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
         m.refresh(0.0);
         begin(&mut m, 1.0);
         sessions(
@@ -1719,6 +1878,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
             (minor::CONN_CONNECTING, "before it connected"),
         ] {
             let mut m = Model::new(cfg(), None, vec![], vec![]);
+            sessions(&mut m, vec![], 0.0);
             m.refresh(0.0);
             begin(&mut m, 1.0);
             sessions(&mut m, vec![session("/s/1", minor, 1.5)], 2.0);
@@ -1828,16 +1988,16 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
             0.0,
         );
         m.refresh(0.0);
-        m.checked("work", Some("/s/1"), report(false));
+        checked(&mut m, "/s/1", report(false));
         m.refresh(10.0);
         assert_eq!(phase(&m), Phase::Held, "one bad check is not enough");
         assert_eq!(m.fails("work"), 1);
-        m.checked("work", Some("/s/1"), report(false));
+        checked(&mut m, "/s/1", report(false));
         let e = m.refresh(20.0);
         assert_eq!(phase(&m), Phase::Stale);
         assert_eq!(whats(&e), vec!["stale"]);
         assert_eq!(m.snap.lamp, "stale");
-        m.checked("work", Some("/s/1"), report(true));
+        checked(&mut m, "/s/1", report(true));
         let e = m.refresh(30.0);
         assert_eq!(phase(&m), Phase::Held);
         assert_eq!(whats(&e), vec!["recovered"]);
@@ -1851,7 +2011,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         connected(&mut m, "/s/1");
         assert_eq!(m.snap.lamp, "unchecked");
         assert!(!m.snap.profile("work").unwrap().usable);
-        m.checked("work", Some("/s/1"), report(false));
+        checked(&mut m, "/s/1", report(false));
         m.refresh(1.0);
         assert_eq!(
             (m.snap.lamp.as_str(), m.snap.word.as_str()),
@@ -1860,11 +2020,11 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         assert!(!m.snap.profile("work").unwrap().usable);
         let mut half = report(true);
         half.probes[1].ok = false;
-        m.checked("work", Some("/s/1"), half);
+        checked(&mut m, "/s/1", half);
         m.refresh(2.0);
         assert_eq!(m.snap.lamp, "degraded");
         assert!(m.snap.profile("work").unwrap().usable, "the tunnel works");
-        m.checked("work", Some("/s/1"), report(true));
+        checked(&mut m, "/s/1", report(true));
         m.refresh(3.0);
         assert_eq!(m.snap.lamp, "held");
         // Slept: what was checked may no longer hold.
@@ -1887,19 +2047,19 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     fn a_check_of_another_session_or_while_reconnecting_proves_nothing() {
         let mut m = Model::new(cfg(), None, vec![], vec![]);
         connected(&mut m, "/s/1");
-        m.checked("work", Some("/s/0"), report(false));
-        m.checked("work", Some("/s/0"), report(false));
+        checked(&mut m, "/s/0", report(false));
+        checked(&mut m, "/s/0", report(false));
         m.refresh(1.0);
         assert_eq!(m.fails("work"), 0);
         move_to(&mut m, minor::CONN_RECONNECTING);
         m.refresh(2.0);
-        m.checked("work", Some("/s/1"), report(false));
-        m.checked("work", Some("/s/1"), report(false));
+        checked(&mut m, "/s/1", report(false));
+        checked(&mut m, "/s/1", report(false));
         move_to(&mut m, minor::CONN_CONNECTED);
         m.refresh(3.0);
         assert_eq!(phase(&m), Phase::Held);
         // Nor does one from before it.
-        m.checked("work", Some("/s/1"), report(false));
+        checked(&mut m, "/s/1", report(false));
         move_to(&mut m, minor::CONN_RECONNECTING);
         m.refresh(4.0);
         move_to(&mut m, minor::CONN_CONNECTED);
@@ -1915,7 +2075,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         for t in 1..5 {
             let mut r = report(false);
             r.offline = true;
-            m.checked("work", Some("/s/1"), r);
+            checked(&mut m, "/s/1", r);
             m.refresh(t as f64);
         }
         assert_eq!(phase(&m), Phase::Held);
@@ -1929,9 +2089,9 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         let id = ask(&mut m);
         m.refresh(1.0);
         assert_eq!(m.snap.lamp, "unchecked");
-        m.checked("work", Some("/s/1"), report(false));
+        checked(&mut m, "/s/1", report(false));
         assert_eq!(resolved(&m.refresh(2.0), id), None);
-        m.checked("work", Some("/s/1"), report(false));
+        checked(&mut m, "/s/1", report(false));
         assert!(matches!(resolved(&m.refresh(20.0), id), Some(Err(_))));
     }
 
@@ -1997,6 +2157,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     #[test]
     fn asks_settle_when_the_profile_is_held() {
         let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
         m.refresh(0.0);
         let id = m
             .ask(Ask {
@@ -2018,7 +2179,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         );
         let e = m.refresh(3.0);
         assert!(!e.contains(&Effect::Resolve(id, Ok(()))), "not proven yet");
-        m.checked("work", Some("/s/1"), report(true));
+        checked(&mut m, "/s/1", report(true));
         let e = m.refresh(4.0);
         assert!(e.contains(&Effect::Resolve(id, Ok(()))));
         assert!(m.snap.asks.is_empty());
@@ -2055,6 +2216,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     #[test]
     fn an_accepted_request_leaves_the_lamp_to_the_connect() {
         let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
         m.refresh(0.0);
         let id = ask(&mut m);
         m.refresh(1.0);
@@ -2083,6 +2245,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     fn an_accepted_request_settles_however_the_connect_ends() {
         // Cancelled.
         let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
         m.refresh(0.0);
         let id = ask(&mut m);
         m.accept(id, 1.0);
@@ -2092,6 +2255,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         assert!(matches!(resolved(&m.refresh(2.0), id), Some(Err(_))));
         // The session goes away during the sign-in.
         let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
         m.refresh(0.0);
         let id = ask(&mut m);
         m.accept(id, 1.0);
@@ -2106,6 +2270,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         assert!(matches!(resolved(&m.refresh(3.0), id), Some(Err(_))));
         // It cannot even begin.
         let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
         m.refresh(0.0);
         let id = ask(&mut m);
         m.accept(id, 1.0);
@@ -2173,6 +2338,334 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
                 .any(|x| matches!(x, Effect::Bar(l) if l.contains("broken")))
         );
         assert_eq!(m.snap.history[0].what, "broken");
+    }
+
+    #[test]
+    fn a_scan_that_fails_is_worth_another() {
+        // At start, when nobody knows what there is.
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        assert!(m.watching());
+        m.scan_failed();
+        m.refresh(0.5);
+        assert_eq!(m.snap.lamp, "offline", "off would be a guess");
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_CONNECTED, 0.1)],
+            1.0,
+        );
+        let e = m.refresh(1.0);
+        assert_eq!(phase(&m), Phase::Held);
+        assert!(whats(&e).is_empty(), "it was there all along");
+        sessions(&mut m, vec![], 1.5);
+        assert!(!m.watching());
+        // And after a signal.
+        m.scan_failed();
+        assert!(m.watching());
+        sessions(&mut m, vec![], 2.0);
+        assert!(!m.watching());
+    }
+
+    #[test]
+    fn a_reconnect_that_cannot_end_the_old_one_shows_it() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        let id = begin(&mut m, 10.0);
+        m.refresh(10.0);
+        assert_eq!(phase(&m), Phase::Starting);
+        // openvpn3 refused.
+        m.refused("work");
+        m.start_failed("work", id, "not now".into());
+        let e = m.refresh(11.0);
+        assert_eq!(phase(&m), Phase::Held, "it is up, whatever was tried");
+        assert!(whats(&e).is_empty(), "and was all along");
+        assert!(e.contains(&Effect::Check("work".into())));
+        // Cancelled while it was being ended, and that was refused.
+        begin(&mut m, 20.0);
+        m.refresh(20.0);
+        m.stopping("work", 21.0);
+        m.refused("work");
+        m.refresh(22.0);
+        assert_eq!(phase(&m), Phase::Held);
+        // openvpn3 said yes and did nothing.
+        let id = begin(&mut m, 30.0);
+        m.refresh(30.0);
+        m.start_failed("work", id, "New tunnel did not respond".into());
+        m.refresh(31.0);
+        assert_eq!(phase(&m), Phase::Failed);
+        assert_eq!(m.ack("work", 32.0), Some(vec![]), "nothing dead to end");
+        m.refresh(32.0);
+        assert_eq!(phase(&m), Phase::Held);
+        let id = begin(&mut m, 40.0);
+        m.start_failed("work", id, "New tunnel did not respond".into());
+        m.refresh(41.0);
+        assert_eq!(phase(&m), Phase::Failed);
+        m.refresh(60.0);
+        assert_eq!(phase(&m), Phase::Held, "it never went");
+    }
+
+    #[test]
+    fn red_outlives_a_config_without_its_profile() {
+        let red = vec![Red {
+            profile: "work".into(),
+            phase: Phase::Dropped,
+            since: 5.0,
+            reason: "the session ended without being asked to".into(),
+        }];
+        // Started with a typo in the config.
+        let mut m = Model::new(Config::default(), Some("typo".into()), vec![], red.clone());
+        let e = m.refresh(10.0);
+        assert!(!e.iter().any(|x| matches!(x, Effect::Red(_))), "kept");
+        m.reload(cfg(), &BTreeMap::new());
+        m.refresh(11.0);
+        assert_eq!(phase(&m), Phase::Dropped);
+        assert_eq!(m.snap.profile("work").unwrap().since, 5.0);
+        // The file went away, and came back.
+        m.reload(Config::default(), &BTreeMap::new());
+        let e = m.refresh(12.0);
+        assert!(!e.iter().any(|x| matches!(x, Effect::Red(_))), "kept");
+        m.reload(cfg(), &BTreeMap::new());
+        m.refresh(13.0);
+        assert_eq!(phase(&m), Phase::Dropped);
+        m.ack("work", 14.0);
+        assert!(m.refresh(14.0).contains(&Effect::Red(vec![])));
+    }
+
+    #[test]
+    fn a_start_under_way_is_known_before_it_runs() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        assert!(!m.any_start());
+        let id = begin(&mut m, 1.0);
+        assert!(m.any_start());
+        m.start_failed("work", id, "no".into());
+        assert!(!m.any_start());
+    }
+
+    #[test]
+    fn a_check_from_before_a_reconnect_proves_nothing() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        let of = m.checking("work");
+        move_to(&mut m, minor::CONN_RECONNECTING);
+        m.refresh(1.0);
+        move_to(&mut m, minor::CONN_CONNECTED);
+        m.refresh(2.0);
+        m.checked("work", &of, report(true));
+        m.refresh(3.0);
+        assert_eq!(m.snap.lamp, "unchecked");
+        assert!(!m.snap.profile("work").unwrap().usable);
+        let of = m.checking("work");
+        m.checked("work", &of, report(true));
+        m.refresh(4.0);
+        assert_eq!(m.snap.lamp, "held");
+    }
+
+    #[test]
+    fn probes_that_changed_start_over() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        checked(&mut m, "/s/1", report(false));
+        checked(&mut m, "/s/1", report(false));
+        m.refresh(1.0);
+        assert_eq!(phase(&m), Phase::Stale);
+        let mut c = cfg();
+        c.profiles[0].probes.clear();
+        let claims = [("/home/user/work.ovpn".to_string(), Some("work".to_string()))];
+        m.reload(c, &claims.into_iter().collect());
+        m.refresh(2.0);
+        assert_eq!(phase(&m), Phase::Held);
+        assert_eq!(m.snap.lamp, "unchecked");
+    }
+
+    #[test]
+    fn a_tunnel_with_no_interface_is_never_usable() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        let mut r = report(true);
+        r.device = String::new();
+        r.no_device = Some("tun0".into());
+        checked(&mut m, "/s/1", r);
+        m.refresh(1.0);
+        assert_eq!(
+            (m.snap.lamp.as_str(), m.snap.word.as_str()),
+            ("degraded", "route")
+        );
+        assert!(!m.snap.profile("work").unwrap().usable);
+    }
+
+    #[test]
+    fn names_nobody_can_look_up_are_not_a_dead_tunnel() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        for t in 1..5 {
+            let mut r = report(false);
+            for p in &mut r.probes {
+                p.lookup = true;
+            }
+            r.dns_missing = vec!["zone corp.example.com".into()];
+            checked(&mut m, "/s/1", r);
+            m.refresh(t as f64);
+        }
+        assert_eq!(phase(&m), Phase::Held);
+        assert_eq!(m.snap.word, "dns");
+        assert!(!m.snap.profile("work").unwrap().usable);
+    }
+
+    #[test]
+    fn a_late_session_can_be_dismissed_and_is_remembered() {
+        let late = |at: f64| {
+            let mut m = Model::new(cfg(), None, vec![], vec![]);
+            m.refresh(at);
+            sessions(
+                &mut m,
+                vec![session("/s/1", minor::CONN_CONNECTING, at)],
+                at,
+            );
+            m.refresh(at);
+            m.refresh(at + 61.0);
+            assert_eq!(phase(&m), Phase::Failed);
+            m
+        };
+        let mut m = late(100.0);
+        assert_eq!(m.ack("work", 162.0), Some(vec!["/s/1".to_string()]));
+        for t in [162.0, 163.0] {
+            let e = m.refresh(t);
+            assert_eq!(phase(&m), Phase::Off);
+            assert!(whats(&e).is_empty());
+        }
+        // The next daemon finds the session it was red about.
+        let red = vec![red_of("work", &late(100.0).tracks["work"])];
+        let mut m = Model::new(cfg(), None, vec![], red);
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_CONNECTING, 100.0)],
+            170.0,
+        );
+        let e = m.refresh(170.0);
+        assert_eq!(phase(&m), Phase::Failed);
+        assert!(!e.iter().any(|x| matches!(x, Effect::Red(_))));
+    }
+
+    #[test]
+    fn what_a_cancelled_start_leaves_is_never_the_next_ones() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
+        m.refresh(0.0);
+        begin(&mut m, 1.0);
+        m.stopping("work", 1.5);
+        m.refresh(1.5);
+        let newer = begin(&mut m, 2.0);
+        m.refresh(2.0);
+        // The first one's session turns up.
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_CONNECTED, 2.5)],
+            2.5,
+        );
+        let e = m.refresh(2.5);
+        assert!(e.contains(&Effect::End("/s/1".into())));
+        assert_eq!(phase(&m), Phase::Starting);
+        assert!(m.starting("work", newer));
+        // Once none can turn up any more, the next one begins.
+        m.refresh(4.6);
+        assert!(m.settled("work", 4.6));
+        sessions(
+            &mut m,
+            vec![session("/s/2", minor::CONN_CONNECTED, 6.0)],
+            6.0,
+        );
+        m.refresh(6.0);
+        assert_eq!(phase(&m), Phase::Held);
+    }
+
+    #[test]
+    fn zero_turns_the_limits_off() {
+        let mut c = cfg();
+        c.checks.silence = 0;
+        c.checks.grace = 0;
+        let mut m = Model::new(c, None, vec![], vec![]);
+        let mut s = session("/s/1", minor::CONN_CONNECTING, 0.0);
+        sessions(&mut m, vec![s.clone()], 0.0);
+        m.refresh(0.0);
+        m.refresh(100_000.0);
+        assert_eq!(phase(&m), Phase::Starting, "grace = 0 waits forever");
+        s.status.minor = minor::CONN_CONNECTED;
+        s.stats.insert("BYTES_OUT".into(), 1);
+        read(&mut m, s.clone(), 100_001.0);
+        m.refresh(100_001.0);
+        s.stats.insert("BYTES_OUT".into(), 900);
+        read(&mut m, s, 100_002.0);
+        m.refresh(100_002.0);
+        m.refresh(200_000.0);
+        assert_eq!(phase(&m), Phase::Held, "silence = 0 is off");
+    }
+
+    #[test]
+    fn silence_says_nothing_without_a_network() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        let mut s = session("/s/1", minor::CONN_CONNECTED, 0.0);
+        s.stats.insert("BYTES_OUT".into(), 1);
+        sessions(&mut m, vec![s.clone()], 0.0);
+        m.refresh(0.0);
+        s.stats.insert("BYTES_OUT".into(), 900);
+        read(&mut m, s, 10.0);
+        m.refresh(24.0);
+        let quiet = |m: &Model| m.snap.profile("work").unwrap().silent_for;
+        assert_eq!(quiet(&m), None, "too short to mention");
+        m.refresh(26.0);
+        assert_eq!(quiet(&m), Some(16.0));
+        m.set_offline(true);
+        m.refresh(150.0);
+        assert_eq!(phase(&m), Phase::Held);
+        m.set_offline(false);
+        m.refresh(151.0);
+        assert_eq!(phase(&m), Phase::Stale);
+    }
+
+    #[test]
+    fn what_is_kept_never_names_the_server() {
+        for addresses in [false, true] {
+            let mut c = cfg();
+            c.drawer.addresses = addresses;
+            let mut m = Model::new(c, None, vec![], vec![]);
+            m.refresh(0.0);
+            let mut s = session("/s/1", minor::CONN_FAILED, 1.0);
+            s.status.message = "Cannot resolve vpn.example.com:1194 (198.51.100.7)".into();
+            let mut other = s.clone();
+            other.path = "/s/2".into();
+            other.profile = None;
+            sessions(&mut m, vec![s, other], 1.0);
+            let e = m.refresh(1.0);
+            let kept = format!("{e:?}");
+            assert!(kept.contains("Cannot resolve"), "{kept}");
+            for secret in ["vpn.example.com", "198.51.100.7"] {
+                let history: Vec<_> = e
+                    .iter()
+                    .filter(|x| match x {
+                        Effect::History(_) | Effect::Red(_) => true,
+                        Effect::Bar(_) => !addresses,
+                        _ => false,
+                    })
+                    .collect();
+                assert!(!format!("{history:?}").contains(secret));
+                let json = serde_json::to_string(&m.snap).unwrap();
+                assert_eq!(json.contains(secret), addresses, "{json}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_request_is_cut() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        m.ask(Ask {
+            profile: "work".into(),
+            requester: "x".repeat(3000),
+            reason: "y".repeat(9000),
+            ..Default::default()
+        })
+        .unwrap();
+        m.refresh(0.0);
+        assert_eq!(m.snap.asks[0].requester.chars().count(), REQUESTER_MAX + 1);
+        assert_eq!(m.snap.asks[0].reason.chars().count(), REQUEST_MAX + 1);
     }
 
     #[test]

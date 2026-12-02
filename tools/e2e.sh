@@ -5,7 +5,8 @@
 #
 #   tools/e2e.sh [path/to/tablet]      (default: target/debug/tablet)
 #
-# Every check polls for up to 8 seconds instead of sleeping a fixed time.
+# Every check polls for up to 8 seconds (or as many as it says) instead of
+# sleeping a fixed time; a sleep only waits for something not to happen.
 set -euo pipefail
 
 if [[ -z ${TABLET_E2E_INNER:-} ]]; then
@@ -23,7 +24,6 @@ if [[ -z ${TABLET_E2E_INNER:-} ]]; then
 fi
 
 here=$(cd "$(dirname "$0")" && pwd)
-tablet=$TABLET_BIN
 python=${PYTHON:-python3}
 fake="$python $here/fake-openvpn3.py"
 # The fake openvpn3 is the "system" bus as far as the daemon knows.
@@ -31,45 +31,72 @@ export DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS
 # Socket paths must stay short (sun_path), so not a deep workspace path.
 root=$(mktemp -d /tmp/tb-e2e.XXXXXX)
 export TABLET_RUNTIME_DIR=$root/run TABLET_STATE_DIR=$root/state TABLET_CONFIG_DIR=$root/config
-mkdir -p "$TABLET_CONFIG_DIR"
+mkdir -p "$TABLET_CONFIG_DIR" "$root/bin" "$root/xdg/waybar"
+# No waybar config but the one a check writes here.
+export XDG_CONFIG_HOME=$root/xdg
+# A copy, so it can be replaced as an upgrade does. The drawer is a script
+# that says which desktop it was started on.
+tablet=$root/bin/tablet
+cp "$TABLET_BIN" "$tablet"
+printf '#!/bin/sh\necho "$WAYLAND_DISPLAY" > %s/board-display\n' "$root" > "$root/bin/tablet-board"
+chmod +x "$root/bin/tablet-board"
 # What the next `session-start` does (the daemon runs it, so not an
 # environment variable of the command that asks).
 export FAKE_OPENVPN3_MODE_FILE=$root/mode
 mode() { echo "$1" > "$root/mode"; }
-touch "$root/work.ovpn"
+echo "remote vpn.example.com 1194 udp" > "$root/work.ovpn"
+cp "$root/work.ovpn" "$root/lab.ovpn"
 
-# A listener the probe can reach, and a config that points at it.
+# A listener the probe can reach, which counts who calls, and a config that
+# points at it. By name: nothing here says what the DNS is, and an answer by
+# name does.
 $python -c '
 import socket, sys
 s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(16)
 open(sys.argv[1], "w").write(str(s.getsockname()[1]))
 while True:
     c, _ = s.accept(); c.close()
+    open(sys.argv[1] + ".calls", "a").write("x")
 ' "$root/port" &
 pids=($!)
 for _ in $(seq 50); do [[ -s $root/port ]] && break; sleep 0.1; done
 port=$(cat "$root/port")
 
+rereads() { grep -c "reread the config" "$TABLET_STATE_DIR/daemon.log" 2>/dev/null || true; }
+# Writes a config and waits until a running daemon has read it.
+#   config <probe> [seconds between checks] [start timeout] [binaries]
 config() {
+  local before; before=$(rereads)
   cat > "$TABLET_CONFIG_DIR/config.toml" <<EOF
 [checks]
-every = 0
+every = ${2:-0}
 grace = 4
 
 [openvpn3]
 command = "$fake"
+start_timeout = ${3:-300}
 
 [doctor]
-binaries = []
+binaries = [${4:-}]
 
 [[profile]]
 name = "work"
 ovpn = "$root/work.ovpn"
 zones = ["corp.example.com"]
 probes = ["$1"]
+
+[[profile]]
+name = "lab"
+ovpn = "$root/lab.ovpn"
 EOF
+  [[ -S $TABLET_RUNTIME_DIR/tablet.sock ]] || return 0
+  for _ in $(seq 80); do [[ $(rereads) -gt ${before:-0} ]] && return; sleep 0.1; done
+  echo "e2e: the daemon did not reread its config" >&2
+  exit 1
 }
-config "127.0.0.1:$port"
+touch "$root/port.calls"
+good="localhost:$port"
+config "$good"
 
 # One request straight to this daemon's socket, as the drawer sends it.
 ask_daemon() {
@@ -97,8 +124,9 @@ fail() {
   echo "--- daemon.log" >&2; cat "$TABLET_STATE_DIR/daemon.log" >&2 || true
   exit 1
 }
+within=8
 expect() {
-  for _ in $(seq 80); do
+  for _ in $(seq $((within * 10))); do
     if eval "$2" >/dev/null 2>&1; then
       passed=$((passed + 1))
       echo "ok   $1"
@@ -113,6 +141,12 @@ expect() {
 phase() { "$tablet" status --json | jq -r '.profiles[] | select(.name == "work") | .phase'; }
 lamp() { tail -1 "$root/bar.out" | jq -r '.class[0]'; }
 path() { "$tablet" status --json | jq -r '.profiles[0].session.path'; }
+lab() { "$tablet" status --json | jq -r '.profiles[] | select(.name == "lab") | .phase'; }
+calls() { wc -c < "$root/port.calls"; }
+checked_at() { "$tablet" status --json | jq -r '.profiles[0].checks.at'; }
+daemon_pid() { cat "$TABLET_RUNTIME_DIR/daemon.lock"; }
+# The exit status of a command that may fail; what it said is in code.out.
+code() { local c=0; "$@" > "$root/code.out" 2>&1 || c=$?; echo $c; }
 run() { "$tablet" "$@" > "$root/run.out" 2>&1 || fail "tablet $* ($(cat "$root/run.out"))"; }
 
 $fake serve &
@@ -129,29 +163,65 @@ barpid=$!
 expect "the bar starts the daemon and shows a dim lamp" '[[ $(lamp) == off ]]'
 expect "the profile is off" '[[ $(phase) == off ]]'
 
+# A tunnel that is off is not probed: its hosts' names would be looked up, and
+# the hosts called, outside of it.
+n=$(calls)
+expect "a check of a tunnel that is off exits 75" '[[ $(code "$tablet" check work) == 75 ]]'
+expect "and calls nobody" '[[ $(calls) == "$n" ]]'
+expect "doctor finds nothing wrong" '[[ $(code "$tablet" doctor) == 0 ]]'
+expect "and says it looked at no libraries" 'grep -q "info libraries" "$root/code.out"'
+mv "$root/work.ovpn" "$root/away.ovpn"
+expect "but finds a missing profile" '[[ $(code "$tablet" doctor) == 1 ]]'
+mv "$root/away.ovpn" "$root/work.ovpn"
+echo '{ // "exec": "tablet bar"
+  "modules-right": [] }' > "$root/xdg/waybar/config.jsonc"
+expect "and a bar that does not run the module" '[[ $(code "$tablet" doctor) == 1 ]]'
+echo '{ "include": "mods.json", "modules-right": ["custom/tablet"] }' > "$root/xdg/waybar/config.jsonc"
+echo '{ "custom/tablet": { "exec": "tablet bar" } }' > "$root/xdg/waybar/mods.json"
+expect "one that includes it does" '[[ $(code "$tablet" doctor) == 0 ]] && grep -q "lists \"custom/tablet\"" "$root/code.out"'
+rm -r "$root/xdg/waybar"; mkdir "$root/xdg/waybar"
+
+# Started by a bar with no desktop, the drawer still opens on the clicker's.
+WAYLAND_DISPLAY=wayland-9 "$tablet" toggle > /dev/null
+expect "the drawer opens where the click was" '[[ $(cat "$root/board-display") == wayland-9 ]]'
+
 run connect
 expect "connect starts a session and the lamp goes frost" '[[ $(lamp) == held ]]'
 expect "status says held" '[[ $(phase) == held ]]'
-expect "the device is known" '[[ $("$tablet" status --json | jq -r ".profiles[0].session.device") == tun9 ]]'
+expect "the device is known" '[[ $("$tablet" status --json | jq -r ".profiles[0].session.device") == lo ]]'
 expect "history says connected" 'grep -q "\"what\":\"connected\"" "$TABLET_STATE_DIR/history.jsonl"'
 "$tablet" check > "$root/check.out" || fail "check of a working tunnel exited $?"
-expect "check reports the probe" 'grep -q "ok    127.0.0.1:$port" "$root/check.out"'
+expect "check reports the probe" 'grep -q "ok    localhost:$port" "$root/check.out"'
 expect "why names the profile and exits 0" '"$tablet" why https://wiki.corp.example.com/x | grep -q "needs work"'
+
+# An interface that is not there carries nothing, whatever answers.
+p=$(path)
+$fake ctl device "$p" gone0
+expect "a tunnel without its interface is not frost" '{ "$tablet" check > /dev/null || true; [[ $(lamp) == degraded ]]; }'
+expect "nor usable" '[[ $("$tablet" status --json | jq ".profiles[0].usable") == false ]] && "$tablet" status | grep -q "no interface gone0"'
+$fake ctl device "$p" lo
+expect "and is again with it" '{ "$tablet" check > /dev/null || true; [[ $(lamp) == held ]]; }'
+
+# Checked every so often without being asked.
+config "$good" 1
+sleep 1
+at=$(checked_at)
+expect "checks.every checks by itself" '[[ $(checked_at) != "$at" ]]'
+config "$good"
 
 # The probe stops answering: one failed check is not enough, two are.
 config "name.invalid:443"
-sleep 0.5
 set +e; "$tablet" check > "$root/check.out"; code=$?; set -e
 [[ $code == 75 ]] || fail "a failing check should exit 75, not $code"
 passed=$((passed + 1)); echo "ok   a failing check exits 75"
-"$tablet" check > /dev/null || true
-expect "two failed checks make it stale" '[[ $(phase) == stale && $(lamp) == stale ]]'
+within=25
+expect "a failed check is repeated, and two make it stale" '[[ $(phase) == stale && $(lamp) == stale ]]'
+within=8
 set +e; "$tablet" why wiki.corp.example.com > "$root/why.out"; code=$?; set -e
 [[ $code == 75 ]] || fail "why on a stale profile should exit 75, not $code"
 grep -q "This is the VPN, not the service" "$root/why.out" || fail "why does not blame the VPN: $(cat "$root/why.out")"
 passed=$((passed + 1)); echo "ok   why says it is the VPN and exits 75"
-config "127.0.0.1:$port"
-sleep 0.5
+config "$good"
 run check
 expect "a passing check brings it back" '[[ $(phase) == held ]]'
 expect "history says recovered" 'grep -q "\"what\":\"recovered\"" "$TABLET_STATE_DIR/history.jsonl"'
@@ -182,6 +252,11 @@ done
 sleep 1
 expect "a forged signal is ignored" '[[ $(phase) == held && $(lamp) == held ]]'
 expect "and leaves nothing in the history" '! grep -q signin "$TABLET_STATE_DIR/history.jsonl"'
+# Nor do a great many of them keep the daemon from seeing what does happen.
+for name in $(bus_call ListNames | grep -o ":1\.[0-9]*"); do
+  [[ $(bus_call GetConnectionUnixProcessID "$name") == "(uint32 $pid,)" ]] || continue
+  $fake flood "$name" "$p" 2000
+done
 
 # The server ends the session behind our back.
 p=$(path)
@@ -195,6 +270,9 @@ cp "$TABLET_CONFIG_DIR/config.toml" "$root/good.toml"
 echo 'zone = "typo"' >> "$TABLET_CONFIG_DIR/config.toml"
 expect "a config typo is reported" '[[ $("$tablet" status --json | jq -r .config_error) == *zone* ]]'
 expect "and changes nothing else" '[[ $(phase) == dropped ]]'
+expect "nor which profile is the default" '[[ $(code "$tablet" need --timeout=1 -- true) == 75 ]]'
+"$tablet" restart > /dev/null
+expect "a daemon that starts with it knows no profile" '[[ $(lamp) == degraded ]]'
 mv "$TABLET_CONFIG_DIR/config.toml" "$TABLET_CONFIG_DIR/config.toml~"
 cp "$root/good.toml" "$TABLET_CONFIG_DIR/config.toml"
 expect "nor does fixing it" '[[ $("$tablet" status --json | jq -r .config_error) == null && $(phase) == dropped ]]'
@@ -273,8 +351,9 @@ expect "a web sign-in pulses amber" '[[ $(phase) == signin ]] && tail -1 "$root/
 expect "the sign-in page is known" '[[ $("$tablet" status --json | jq -r ".profiles[0].signin_page") == true ]]'
 expect "but not shown" '! "$tablet" status --json | grep -q login.example.com'
 echo "#!/bin/sh" > "$root/opener"; echo "echo \"\$@\" > $root/opened" >> "$root/opener"; chmod +x "$root/opener"
+n=$(rereads)
 sed -i "s|^command = .*|&\nopener = \"$root/opener\"|" "$TABLET_CONFIG_DIR/config.toml"
-sleep 1
+expect "the opener is taken in" '[[ $(rereads) -gt $n ]]'
 run signin
 expect "signin opens it" 'grep -q "^https://login.example.com/auth?state=x$" "$root/opened"'
 expect "the log never has the sign-in URL" '! grep -q "login.example.com" "$TABLET_STATE_DIR/daemon.log"'
@@ -299,6 +378,112 @@ mode broken; run connect
 expect "a start that fails is failed with openvpn3's words" '"$tablet" status | grep -q "New tunnel did not respond"'
 run ack
 mode connect
+
+# Nor does what openvpn3 says of the server reach anything that is kept.
+mode unresolved; run connect
+expect "a server that does not resolve is said without its name" '"$tablet" status | grep -q "Cannot resolve <server> <server>"'
+run ack
+mode auth-url; run connect
+expect "a sign-in waits" '[[ $(phase) == signin ]]'
+$fake ctl status "$(path)" 2 10 "Cannot resolve vpn.example.com:1194 (198.51.100.7)"
+expect "nor is it named when the session says so" '[[ $(phase) == failed ]] && "$tablet" status | grep -q "Cannot resolve <server> <server>"'
+expect "and it is kept nowhere" '! grep -rqE "vpn.example.com|198.51.100.7" "$TABLET_STATE_DIR" && ! "$tablet" status --json | grep -qE "vpn.example.com|198.51.100.7" && ! grep -qE "vpn.example.com|198.51.100.7" "$root/bar.out"'
+run ack
+expect "dismissed" '[[ $(phase) == off ]]'
+mode broken
+expect "connect --wait exits 75 when it fails" '[[ $(code "$tablet" connect --wait) == 75 ]]'
+run ack
+mode connect
+
+# A session-start that never ends is stopped.
+config "$good" 0 10
+mode hang; run connect
+within=16
+expect "a start that takes too long fails" '"$tablet" status | grep -q "did not finish in time"'
+within=8
+run ack; mode connect
+config "$good"
+
+# openvpn3 that could not start a tunnel is not asked to.
+$python -c '
+import sys
+data = open("/bin/true", "rb").read()
+assert b"libc.so.6" in data
+open(sys.argv[1], "wb").write(data.replace(b"libc.so.6", b"libq.so.6"))
+' "$root/broken-openvpn3"
+config "$good" 0 300 "\"$root/broken-openvpn3\""
+ask_daemon '{"cmd":"doctor"}' > /dev/null
+expect "a library that is gone is found" '[[ $(code "$tablet" doctor) == 1 ]] && "$tablet" status | grep -q "openvpn3 cannot start: libq.so.6"'
+expect "and a connect is refused" '[[ $(code "$tablet" connect) == 1 ]] && grep -q "libq.so.6" "$root/code.out" && [[ $($fake list | wc -l) == 0 ]]'
+run ack
+config "$good"
+ask_daemon '{"cmd":"doctor"}' > /dev/null
+
+# Two profiles: what is said about one is not done to the other.
+run connect; run connect lab
+expect "two profiles are held" '[[ $(phase) == held && $(lab) == held ]]'
+run disconnect
+expect "disconnect ends the default one" '[[ $(phase) == off ]]'
+sleep 1
+expect "and leaves the other" '[[ $(lab) == held && $($fake list | wc -l) == 1 ]]'
+run connect
+expect "both again" '[[ $(phase) == held ]]'
+run disconnect --all
+expect "--all ends every session" '[[ $(phase) == off && $(lab) == off && $($fake list | wc -l) == 0 ]]'
+
+# Sessions that are nobody's here.
+$fake session-start --config "$root/other.ovpn" > /dev/null
+expect "a session no profile claims is listed apart" '[[ $("$tablet" status --json | jq ".others | length") == 1 ]]'
+expect "without its server" '! "$tablet" status --json | grep -qE "vpn.example.com|198.51.100.7"'
+$fake ctl remove "$($fake list)"
+$fake session-start --config "$root/work.ovpn" > /dev/null
+expect "one started by hand is the profile's" '[[ $(phase) == held ]]'
+$fake ctl owner "$($fake list)" 4242
+expect "but not another user's" '[[ $("$tablet" status --json | jq ".others | length") == 1 && $("$tablet" status --json | jq ".profiles[0].session") == null ]]'
+$fake ctl remove "$($fake list)"
+run ack
+expect "nothing is left" '[[ $(phase) == off && $($fake list | wc -l) == 0 ]]'
+
+# openvpn3 will not end a session: it goes on, and so does the lamp.
+run connect
+expect "connected once more" '[[ $(lamp) == held ]]'
+p=$(path)
+$fake ctl refuse "$p"
+expect "a reconnect that is refused says so" '[[ $(code "$tablet" reconnect) == 1 ]] && grep -q "not now" "$root/code.out"'
+expect "and the tunnel still shows" '[[ $(phase) == held && $(path) == "$p" ]]'
+$fake ctl allow "$p"
+
+# The session manager hangs while a daemon starts: it looks again.
+kill -STOP $servepid
+"$tablet" restart > /dev/null
+expect "until it can, it does not say off" '[[ $(lamp) == offline ]]'
+expect "and connects nothing" '[[ $(code "$tablet" connect) == 1 ]] && grep -q "no telling" "$root/code.out"'
+sleep 6
+kill -CONT $servepid
+within=15
+expect "a daemon that could not look at first looks again" '[[ $(phase) == held ]]'
+within=8
+
+# Its socket is removed: it notices, and the bar starts one that has one.
+rm "$TABLET_RUNTIME_DIR/tablet.sock"
+within=20
+expect "a daemon nobody can reach gives way" '[[ -S $TABLET_RUNTIME_DIR/tablet.sock && $(phase) == held ]]'
+
+# An upgrade replaces the binary: daemon and bar run the new one.
+old=$(daemon_pid)
+cp "$TABLET_BIN" "$root/bin/new"; mv "$root/bin/new" "$tablet"
+expect "an upgrade replaces the daemon" '[[ $(daemon_pid) != "$old" && $(phase) == held ]]'
+expect "and the bar" '[[ $(readlink /proc/$barpid/exe) == "$tablet" && $(lamp) == held ]]'
+within=8
+run disconnect
+expect "and off" '[[ $(phase) == off ]]'
+
+# A broken config says nothing about a host.
+cp "$TABLET_CONFIG_DIR/config.toml" "$root/good.toml"
+echo 'zone = "typo"' >> "$TABLET_CONFIG_DIR/config.toml"
+expect "why says nothing with a broken config" '[[ $(code "$tablet" why wiki.corp.example.com) == 1 ]] && grep -q "config is broken" "$root/code.out"'
+cp "$root/good.toml" "$TABLET_CONFIG_DIR/config.toml"
+expect "fixed" '[[ $("$tablet" status --json | jq -r .config_error) == null ]]'
 
 # An agent asks; nobody answers.
 set +e; "$tablet" need work --reason "e2e" --timeout 1 -- true 2> "$root/need.err"; code=$?; set -e
@@ -367,11 +552,25 @@ sleep 6
 expect "nothing starts openvpn3 just to ask it" '[[ ! -e $XDG_DATA_HOME/activated ]]'
 
 # A daemon that hangs is said to, soon, and can be ended.
-kill -STOP "$(cat "$TABLET_RUNTIME_DIR/daemon.lock")"
+kill -STOP "$(daemon_pid)"
+within=30
+expect "the bar does not repeat what a daemon that hangs said last" '[[ $(lamp) == offline ]]'
+within=8
 kill $barpid; wait $barpid 2> /dev/null || true
 set +e; timeout 12 "$tablet" signin 2> "$root/hang.err"; code=$?; set -e
 [[ $code == 1 ]] && grep -q "does not answer" "$root/hang.err" || fail "a hung daemon: exit $code, $(cat "$root/hang.err")"
 "$tablet" restart --force > /dev/null
 expect "restart --force ends a daemon that hangs" '[[ $(phase) == dropped ]]'
+
+# But never a process that only holds the lock.
+ask_daemon '{"cmd":"quit"}' > /dev/null
+expect "the daemon is gone" 'flock -n "$TABLET_RUNTIME_DIR/daemon.lock" true'
+rm -f "$TABLET_RUNTIME_DIR/tablet.sock"
+( flock 9; printf %s "$BASHPID" > "$TABLET_RUNTIME_DIR/daemon.lock"; touch "$root/holds"; exec sleep 60 ) 9<> "$TABLET_RUNTIME_DIR/daemon.lock" &
+holder=$!
+pids+=($holder)
+expect "something else holds the lock" '[[ -e $root/holds ]]'
+expect "restart --force refuses to end it" '[[ $(code "$tablet" restart --force) == 1 ]] && grep -q "not a tablet daemon" "$root/code.out" && kill -0 $holder'
+expect "and doctor says nobody can reach it" '[[ $(code "$tablet" doctor) == 1 ]] && grep -q "socket is gone" "$root/code.out"'
 
 echo "e2e: $passed checks passed"

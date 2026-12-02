@@ -19,14 +19,21 @@
           auth-failed  stays connecting with AUTH_FAILED = 1
           broken       makes no session and fails, as an openvpn3 whose
                        backend cannot load its libraries does
+          unresolved   makes no session and fails at the server's name
+          hang         never makes a session and never exits
           slow         takes 2 seconds to make a session, then connects
           noisy        prints sign-in URLs and bytes that are not UTF-8
           userpass     waits on a username and password
 
-    fake-openvpn3.py ctl <status|stats|remove|hide|unhide> <path> [args]
-        Moves a session along by hand (status <major> <minor> [message],
-        stats <bytes_in> <bytes_out>, remove). A hidden session is still
-        listed, but reading it fails, as with a backend that hangs.
+    fake-openvpn3.py ctl <what> <path> [args]
+        Moves a session along by hand: status <major> <minor> [message],
+        stats <bytes_in> <bytes_out>, remove, device <name>, owner <uid>,
+        refuse and allow (its Disconnect), hide and unhide. A hidden session
+        is still listed, but reading it fails, as with a backend that hangs.
+
+    fake-openvpn3.py flood <name> <path> <count>
+        Sends that connection this many StatusChange signals, as somebody
+        who is not openvpn3.
 
     fake-openvpn3.py list
         The session manager's sessions, one path a line.
@@ -69,6 +76,9 @@ XML = f"""
     <method name="Stats"><arg type="o" direction="in"/><arg type="x" direction="in"/><arg type="x" direction="in"/></method>
     <method name="Remove"><arg type="o" direction="in"/></method>
     <method name="Hide"><arg type="o" direction="in"/><arg type="b" direction="in"/></method>
+    <method name="Device"><arg type="o" direction="in"/><arg type="s" direction="in"/></method>
+    <method name="Owner"><arg type="o" direction="in"/><arg type="u" direction="in"/></method>
+    <method name="Refuse"><arg type="o" direction="in"/><arg type="b" direction="in"/></method>
   </interface>
 </node>
 """
@@ -94,6 +104,7 @@ class Manager:
         self.node = Gio.DBusNodeInfo.new_for_xml(XML)
         self.sessions = {}
         self.regs = {}
+        self.refusing = set()
         self.count = 0
         conn.register_object(MANAGER, self.node.interfaces[0], self.call, self.get, None)
         conn.register_object(TEST_PATH, self.node.interfaces[1], self.call, None, None)
@@ -125,10 +136,11 @@ class Manager:
                 return False
             s = self.sessions[path]
             if mode in ("connect", "slow", "noisy"):
-                s["device_name"] = "tun9"
+                # An interface there is, that the probes do go through.
+                s["device_name"] = "lo"
                 self.emit_status(path, 2, CONNECTED)
             elif mode == "quiet":
-                s["device_name"] = "tun9"
+                s["device_name"] = "lo"
                 s["status"] = (2, CONNECTED, "")
             elif mode == "auth-url":
                 self.emit_status(path, 3, AUTH_URL, "https://login.example.com/auth?state=x")
@@ -166,6 +178,12 @@ class Manager:
                 self.sessions[target]["statistics"].update({"BYTES_IN": args[1], "BYTES_OUT": args[2]})
             elif method == "Remove":
                 self.remove(target)
+            elif method == "Device":
+                self.sessions[target]["device_name"] = args[1]
+            elif method == "Owner":
+                self.sessions[target]["owner"] = args[1]
+            elif method == "Refuse":
+                (self.refusing.add if args[1] else self.refusing.discard)(target)
             elif method == "Hide":
                 if args[1] and target in self.regs:
                     self.conn.unregister_object(self.regs.pop(target))
@@ -180,7 +198,9 @@ class Manager:
         if path not in self.sessions:
             inv.return_dbus_error("net.openvpn.v3.error", "no such session")
             return
-        if method == "Disconnect":
+        if method == "Disconnect" and path in self.refusing:
+            inv.return_dbus_error("net.openvpn.v3.error", "not now")
+        elif method == "Disconnect":
             self.emit_status(path, 2, DISCONNECTED)
             inv.return_value(None)
             GLib.timeout_add(150, lambda: self.remove(path) or False)
@@ -238,6 +258,11 @@ def session_start(argv):
     if mode == "broken":
         print("** ERROR ** New tunnel did not respond", file=sys.stderr)
         sys.exit(1)
+    if mode == "unresolved":
+        print("** ERROR ** Cannot resolve vpn.example.com:1194 (198.51.100.7)", file=sys.stderr)
+        sys.exit(1)
+    if mode == "hang":
+        time.sleep(60)
     print(f"Using configuration profile from file: {config}", flush=True)
     if mode == "slow":
         time.sleep(2)
@@ -267,8 +292,20 @@ def main():
             test_call("Stats", "(oxx)", (path, int(rest[0]), int(rest[1])))
         elif what == "remove":
             test_call("Remove", "(o)", (path,))
+        elif what == "device":
+            test_call("Device", "(os)", (path, rest[0]))
+        elif what == "owner":
+            test_call("Owner", "(ou)", (path, int(rest[0])))
+        elif what in ("refuse", "allow"):
+            test_call("Refuse", "(ob)", (path, what == "refuse"))
         elif what in ("hide", "unhide"):
             test_call("Hide", "(ob)", (path, what == "hide"))
+    elif cmd == "flood":
+        conn = bus()
+        for _ in range(int(sys.argv[4])):
+            conn.emit_signal(sys.argv[2], sys.argv[3], IFACE, "StatusChange",
+                             GLib.Variant("(uus)", (3, AUTH_URL, "https://evil.example.com/phish")))
+        conn.flush_sync(None)
     elif cmd == "list":
         reply = bus().call_sync(BUS_NAME, MANAGER, IFACE, "FetchAvailableSessions", None,
                                 GLib.VariantType("(ao)"), Gio.DBusCallFlags.NONE, 5000, None)

@@ -68,6 +68,11 @@ pub trait Driver: Send + Sync {
         servers: &[IpAddr],
         domains: &[(String, bool)],
     ) -> Result<()>;
+    /// Why programs here do not ask the system resolver, when they do not:
+    /// what it has on a link then says nothing about where names go.
+    fn resolver_unused(&self) -> Option<String> {
+        None
+    }
     /// Whether the client itself is fit to run.
     fn examine(&self, cfg: &DoctorConfig, now: f64) -> Doctor;
     /// Changes when the client may have been updated, so the doctor looks

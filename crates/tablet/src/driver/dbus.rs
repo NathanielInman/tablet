@@ -276,7 +276,49 @@ pub fn link_dns(conn: &Connection, device: &str) -> Result<Dns> {
         &(RESOLVED_LINK,),
     )?;
     let map: HashMap<String, OwnedVariant> = reply.body().deserialize()?;
-    Ok(Dns::from_props(&props(&map)))
+    let mut dns = Dns::from_props(&props(&map));
+    // Not worth losing the rest over.
+    if let Ok(domains) = resolved_property(conn, "Domains") {
+        let name = |index: i32| ifname(index).unwrap_or_else(|| format!("link {index}"));
+        dns.others = Dns::other_domains(&domains, idx)
+            .into_iter()
+            .map(|(index, domain)| (name(index), domain))
+            .collect();
+    }
+    Ok(dns)
+}
+
+/// A property of systemd-resolved's manager.
+fn resolved_property(conn: &Connection, name: &str) -> Result<Value> {
+    let reply = call(
+        conn,
+        RESOLVED,
+        RESOLVED_PATH,
+        PROPERTIES,
+        "Get",
+        &(RESOLVED_MANAGER, name),
+    )?;
+    Ok(value(&*reply.body().deserialize::<OwnedVariant>()?))
+}
+
+/// The interface with that index, from sysfs.
+fn ifname(index: i32) -> Option<String> {
+    std::fs::read_dir("/sys/class/net")
+        .ok()?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .find(|n| ifindex(n) == Some(index))
+}
+
+/// Why programs here do not ask systemd-resolved, when they do not.
+pub fn resolver_unused(conn: &Connection) -> Option<String> {
+    let mode = resolved_property(conn, "ResolvConfMode").ok()?;
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+    tablet_core::checks::resolver_unused(
+        mode.as_str()?,
+        &read("/etc/resolv.conf"),
+        &read("/etc/nsswitch.conf"),
+    )
 }
 
 /// Sets resolvers and domains (with whether each is routing-only) on a

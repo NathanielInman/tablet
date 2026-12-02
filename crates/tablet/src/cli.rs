@@ -5,7 +5,7 @@ use std::io::Write;
 use std::time::Duration;
 use tablet_core::config::Config;
 use tablet_core::model::{Phase, ProfileView, Snapshot};
-use tablet_core::protocol::{Request, SubKind};
+use tablet_core::protocol::Request;
 use tablet_core::route::{self, Route};
 use tablet_core::text::{ago, bytes, span, when};
 use tablet_core::{now, paths};
@@ -301,16 +301,25 @@ pub fn run(args: &[String]) -> Result<i32> {
     }
 }
 
+/// The default profile, as the daemon has it: a config that was broken since
+/// leaves the last one that worked in place.
 fn default_name() -> Result<String> {
-    let (cfg, _) = Config::load();
-    cfg.default_profile()
-        .map(|p| p.name.clone())
-        .ok_or_else(|| {
-            anyhow!(
-                "no profiles yet: add a [[profile]] to {}",
-                paths::tilde(&paths::config_file())
-            )
-        })
+    ensure_daemon()?;
+    let s = snapshot().ok_or_else(|| anyhow!("the Tablet daemon did not answer"))?;
+    default_of(&s)
+}
+
+fn default_of(s: &Snapshot) -> Result<String> {
+    if let Some(p) = s.default_profile() {
+        return Ok(p.name.clone());
+    }
+    Err(match &s.config_error {
+        Some(e) => anyhow!("there are no profiles, and the config is broken: {e}"),
+        None => anyhow!(
+            "no profiles yet: add a [[profile]] to {}",
+            paths::tilde(&paths::config_file())
+        ),
+    })
 }
 
 fn send(req: &Request) -> Result<Option<String>> {
@@ -324,10 +333,19 @@ fn send(req: &Request) -> Result<Option<String>> {
 /// Bar clicks and commands: start the daemon if needed, then ask it.
 fn command(req: Request) -> Result<i32> {
     ensure_daemon()?;
+    tell_desktop();
     if let Some(m) = send(&req)? {
         println!("{m}");
     }
     Ok(0)
+}
+
+/// Tells the daemon which desktop this is, for what it starts there. An
+/// older daemon does not know the request, and nothing depends on it.
+fn tell_desktop() {
+    if let Some(req) = tablet_core::protocol::desktop() {
+        let _ = tablet_core::protocol::request_within(&req, Duration::from_secs(1));
+    }
 }
 
 /// Waits until a profile that was just connected works, or does not.
@@ -342,22 +360,11 @@ fn wait_for(profile: Option<String>) -> Result<i32> {
         let p = s
             .profile(&name)
             .ok_or_else(|| anyhow!(unknown_profile(&s, &name)))?;
-        if p.usable {
-            println!("{name} is connected");
-            return Ok(0);
+        if let Some((text, code)) = outcome(p) {
+            println!("{text}");
+            return Ok(code);
         }
         match p.phase {
-            Phase::Failed | Phase::Dropped | Phase::Stale | Phase::Off => {
-                println!(
-                    "{name} is {}{}",
-                    p.phase.label(),
-                    p.reason
-                        .as_deref()
-                        .map(|r| format!(": {r}"))
-                        .unwrap_or_default()
-                );
-                return Ok(VPN_DOWN);
-            }
             Phase::SignIn if said != Some(Phase::SignIn) => {
                 println!(
                     "{name} waits for you: {}",
@@ -368,6 +375,31 @@ fn wait_for(profile: Option<String>) -> Result<i32> {
         }
         said = Some(p.phase);
     }
+}
+
+/// How a connect ended, once it has: what to say, and the exit status.
+fn outcome(p: &ProfileView) -> Option<(String, i32)> {
+    if p.usable {
+        return Some((format!("{} is connected", p.name), 0));
+    }
+    matches!(
+        p.phase,
+        Phase::Failed | Phase::Dropped | Phase::Stale | Phase::Off
+    )
+    .then(|| {
+        (
+            format!(
+                "{} is {}{}",
+                p.name,
+                p.phase.label(),
+                p.reason
+                    .as_deref()
+                    .map(|r| format!(": {r}"))
+                    .unwrap_or_default()
+            ),
+            VPN_DOWN,
+        )
+    })
 }
 
 /// Asks the daemon to quit and waits until that daemon is gone.
@@ -414,10 +446,19 @@ fn kill_daemon() -> Result<()> {
 }
 
 fn restart(force: bool) -> Result<i32> {
-    if tablet_core::transport::daemon_alive() && !stop_daemon() {
+    let alive = tablet_core::transport::daemon_alive();
+    if alive && !stop_daemon() {
         if !force {
             return Err(anyhow!(
                 "the running daemon does not answer; `tablet restart --force` ends it"
+            ));
+        }
+        kill_daemon()?;
+    } else if !alive && tablet_core::transport::locked() {
+        // Its socket was removed: it runs, and nobody can reach it.
+        if !force {
+            return Err(anyhow!(
+                "a daemon is running that nobody can reach (its socket is gone); `tablet restart --force` ends it"
             ));
         }
         kill_daemon()?;
@@ -487,6 +528,11 @@ fn start_daemon() -> Result<()> {
                 .map(|l| format!(": {}", l.trim_start_matches("tablet: ")))
         })
         .unwrap_or_default();
+    if tablet_core::transport::locked() {
+        return Err(anyhow!(
+            "a daemon is running that nobody can reach; `tablet restart --force` ends it"
+        ));
+    }
     Err(anyhow!(
         "the daemon did not start{said} (see {})",
         paths::tilde(&log)
@@ -501,6 +547,7 @@ fn open(toggle: bool, args: &Args) -> Result<i32> {
         .hint();
     let anchor = bar_anchor::anchor(&cfg.bar.namespace, hint, args.flag("--center"));
     ensure_daemon()?;
+    tell_desktop();
     let tab = args.value("--tab").map(String::from);
     send(&if toggle {
         Request::Toggle { anchor, tab }
@@ -560,24 +607,57 @@ fn reexec_bar() {
     }
 }
 
+/// How long the bar takes a daemon that says nothing at its word before it
+/// asks whether it is still there.
+const BAR_QUIET: Duration = Duration::from_secs(15);
+
 fn bar() -> Result<i32> {
+    use tablet_core::protocol::Next;
     let (cfg, _) = Config::load();
     let offline = serde_json::to_string(&tablet_core::bar::offline(&cfg))?;
     let mut out = std::io::stdout().lock();
     let mut last = String::new();
     let mut started: Option<std::time::Instant> = None;
+    let mut print = |line: &str, last: &mut String| -> std::io::Result<()> {
+        if line != last {
+            writeln!(out, "{line}")?;
+            out.flush()?;
+            *last = line.to_string();
+        }
+        Ok(())
+    };
     loop {
         if paths::exe_replaced() {
             reexec_bar();
         }
-        match tablet_core::protocol::subscribe_raw(SubKind::Bar) {
-            Ok(lines) => {
-                for line in lines {
-                    let Ok(line) = line else { break };
-                    if line != last {
-                        writeln!(out, "{line}")?;
-                        out.flush()?;
-                        last = line;
+        match tablet_core::protocol::subscribe_bar(BAR_QUIET) {
+            Ok(mut lines) => {
+                tell_desktop();
+                // What the daemon said last, for when it answers again.
+                let mut said: Option<String> = None;
+                loop {
+                    match lines.next_line() {
+                        Next::Line(l) => {
+                            print(&l, &mut last)?;
+                            said = Some(l);
+                        }
+                        Next::Quiet => {
+                            if paths::exe_replaced() {
+                                break;
+                            }
+                            // One that hangs knows nothing of the tunnel.
+                            let up = tablet_core::protocol::request_within(
+                                &Request::Ping,
+                                Duration::from_secs(5),
+                            )
+                            .is_ok();
+                            match (&said, up) {
+                                (Some(l), true) => print(l, &mut last)?,
+                                (None, true) => {}
+                                (_, false) => print(&offline, &mut last)?,
+                            }
+                        }
+                        Next::End => break,
                     }
                 }
                 if paths::exe_replaced() {
@@ -591,11 +671,7 @@ fn bar() -> Result<i32> {
             }
             Err(_) => {}
         }
-        if last != offline {
-            writeln!(out, "{offline}")?;
-            out.flush()?;
-            last = offline.clone();
-        }
+        print(&offline, &mut last)?;
         std::thread::sleep(Duration::from_secs(2));
     }
 }
@@ -651,6 +727,9 @@ fn status(json: bool) -> Result<i32> {
         return Ok(0);
     }
     let t = now();
+    if s.unknown {
+        println!("openvpn3 has not answered yet: what is off may be up.");
+    }
     if s.profiles.is_empty() {
         println!(
             "No profiles yet: add a [[profile]] to {}.",
@@ -885,7 +964,13 @@ fn why(target: &str) -> Result<i32> {
             } else {
                 (*p).clone()
             };
-            let (text, code) = verdict(&host, &p, tablet_core::checks::offline(), now());
+            let tunnels: Vec<&str> = s
+                .profiles
+                .iter()
+                .filter_map(|p| p.session.as_ref().map(|x| x.device.as_str()))
+                .collect();
+            let offline = tablet_core::checks::offline(&tunnels);
+            let (text, code) = verdict(&host, &p, offline, now());
             println!(
                 "{host} needs {} (zone {zone}). {text}",
                 profiles.join(" or ")
@@ -921,6 +1006,12 @@ fn verdict(host: &str, p: &ProfileView, offline: bool, t: f64) -> (String, i32) 
             )
         })
         .unwrap_or_default();
+    let missing = || {
+        p.checks
+            .as_ref()
+            .map(|c| c.dns_missing.join(", "))
+            .unwrap_or_default()
+    };
     let own = p.checks.as_ref().and_then(|c| {
         c.probes.iter().find(|pr| {
             tablet_core::checks::parse_target(&pr.target)
@@ -931,6 +1022,10 @@ fn verdict(host: &str, p: &ProfileView, offline: bool, t: f64) -> (String, i32) 
         Phase::Held if !p.usable => (
             match p.health {
                 Health::Unchecked => format!("{name} is connected, but not checked yet."),
+                Health::Dns => format!(
+                    "{name} is connected, but its DNS is missing {}, and the names of its probes do not resolve. This is the VPN's DNS, not the service.",
+                    missing()
+                ),
                 _ => format!(
                     "{name} says it is connected, but {count}. This is most likely the VPN, not the service."
                 ),
@@ -939,23 +1034,23 @@ fn verdict(host: &str, p: &ProfileView, offline: bool, t: f64) -> (String, i32) 
         ),
         Phase::Held => {
             let text = match (own, p.health) {
-                (Some(pr), _) if !pr.ok => format!(
+                (Some(pr), Health::Partial) if !pr.ok => format!(
                     "{name} is connected and {count}, but {} did not answer ({}). The tunnel works: look at the service.",
                     pr.target,
                     pr.error.as_deref().unwrap_or("no answer")
                 ),
-                (_, Health::Unchecked) => format!(
+                (_, Health::Unchecked) if count.is_empty() || count.starts_with("0/0") => format!(
                     "{name} is connected. It has no probes, so Tablet cannot confirm that it works."
+                ),
+                (_, Health::Unchecked) => format!(
+                    "{name} is connected and {count}, but Tablet cannot tell that they went through it."
                 ),
                 (_, Health::Bypassed) => format!(
                     "{name} is connected, but its probes answer without going through it, so they do not confirm that it works."
                 ),
                 (_, Health::Dns) => format!(
                     "{name} is connected and {count}, but its DNS is missing {}. If {host} does not resolve, that is why.",
-                    p.checks
-                        .as_ref()
-                        .map(|c| c.dns_missing.join(", "))
-                        .unwrap_or_default()
+                    missing()
                 ),
                 _ => format!("{name} is connected, {count}. If {host} fails, look at the service."),
             };
@@ -1047,11 +1142,15 @@ fn parse_need(args: &[String]) -> Result<NeedArgs> {
     };
     let mut it = opts.iter();
     while let Some(a) = it.next() {
-        match a.as_str() {
-            "--reason" => out.reason = it.next().ok_or_else(usage)?.clone(),
+        let (name, inline) = match a.split_once('=') {
+            Some((n, v)) if n.starts_with("--") => (n, Some(v.to_string())),
+            _ => (a.as_str(), None),
+        };
+        let mut value = || inline.clone().or_else(|| it.next().cloned());
+        match name {
+            "--reason" => out.reason = value().ok_or_else(|| anyhow!("--reason needs a value"))?,
             "--timeout" => {
-                out.timeout = it
-                    .next()
+                out.timeout = value()
                     .and_then(|t| t.parse().ok())
                     .ok_or_else(|| anyhow!("--timeout takes a number of seconds"))?
             }
@@ -1249,6 +1348,8 @@ fn doctor_client(cfg: &Config) -> bool {
                 ),
             );
         }
+    } else if found.checked == 0 && !found.not_installed {
+        report(None, "libraries", &found.summary());
     } else if !found.not_installed {
         report(
             Some(true),
@@ -1320,6 +1421,7 @@ fn doctor_client(cfg: &Config) -> bool {
                 "apply_dns is on but packaging/polkit/50-tablet.rules is not installed",
             )
         };
+        failed |= ok == Some(false);
         report(ok, "polkit rule", text);
     }
     failed
@@ -1334,9 +1436,11 @@ fn doctor_client(cfg: &Config) -> bool {
     true
 }
 
-/// The Linux desktop pieces: the compositor, waybar and the drawer.
+/// The Linux desktop pieces: the compositor, waybar and the drawer. Returns
+/// whether something failed.
 #[cfg(target_os = "linux")]
-fn doctor_desktop() {
+fn doctor_desktop() -> bool {
+    let mut failed = false;
     match bar_anchor::compositor() {
         Some("Hyprland") => report(
             Some(true),
@@ -1356,14 +1460,14 @@ fn doctor_desktop() {
     }
     match tablet_core::waybar::config_path() {
         Some(p) => {
-            let text = std::fs::read_to_string(&p).unwrap_or_default();
+            let text = tablet_core::waybar::config_text(&p);
             let runs = text.contains("tablet bar");
+            failed |= !runs;
             // Defining the module is not showing it.
             let listed = text.matches("\"custom/tablet\"").count() > 1;
             report(
                 match (runs, listed) {
                     (true, true) => Some(true),
-                    // It may be listed in a file this one includes.
                     (true, false) => None,
                     (false, _) => Some(false),
                 },
@@ -1374,7 +1478,7 @@ fn doctor_desktop() {
                     match (runs, listed) {
                         (true, true) => "runs `tablet bar` and lists \"custom/tablet\"",
                         (true, false) =>
-                            "runs `tablet bar`, but \"custom/tablet\" is in no modules list here",
+                            "runs `tablet bar`, but \"custom/tablet\" is in no modules list",
                         (false, _) => "no module runs `tablet bar`",
                     }
                 ),
@@ -1400,15 +1504,17 @@ fn doctor_desktop() {
             "tablet-board not next to tablet; it must be on PATH",
         ),
     }
+    failed
 }
 
 #[cfg(not(target_os = "linux"))]
-fn doctor_desktop() {
+fn doctor_desktop() -> bool {
     report(
         None,
         "drawer",
         "the waybar module and the drawer are Linux only; use the CLI here",
     );
+    false
 }
 
 fn doctor(repair: bool) -> Result<i32> {
@@ -1458,20 +1564,23 @@ fn doctor(repair: bool) -> Result<i32> {
     failed |= doctor_client(&cfg);
     let alive = tablet_core::transport::daemon_alive();
     let answers = alive && daemon_answers();
-    failed |= alive && !answers;
+    let lost = !alive && tablet_core::transport::locked();
+    failed |= (alive && !answers) || lost;
     report(
         match (alive, answers) {
+            (false, _) if lost => Some(false),
             (false, _) => None,
             (true, ok) => Some(ok),
         },
         "daemon",
         match (alive, answers) {
+            (false, _) if lost => "running, but its socket is gone (`tablet restart --force`)",
             (false, _) => "not running (`tablet bar` or a command starts it)",
             (true, true) => "running",
             (true, false) => "running, but it does not answer (`tablet restart --force`)",
         },
     );
-    doctor_desktop();
+    failed |= doctor_desktop();
     Ok(if failed { 1 } else { 0 })
 }
 
@@ -1619,20 +1728,27 @@ mod tests {
             ok,
             ..Default::default()
         };
-        let held = |probes: Vec<Probe>| {
-            let r = Report {
-                probes,
-                ..Default::default()
-            };
+        let view = |r: Report| {
             let health = r.health();
             ProfileView {
                 name: "work".into(),
                 phase: Phase::Held,
-                usable: !matches!(health, Health::Failing),
+                usable: match health {
+                    Health::Failing => false,
+                    Health::Dns => r.answered(),
+                    _ => true,
+                },
                 health,
                 checks: Some(r),
                 ..Default::default()
             }
+        };
+        let held = |probes: Vec<Probe>| {
+            view(Report {
+                probes,
+                device: "tun0".into(),
+                ..Default::default()
+            })
         };
         let say = |p: &ProfileView| verdict("wiki.corp.example.com", p, false, 0.0);
         let (text, code) = say(&held(vec![probe("wiki.corp.example.com", true)]));
@@ -1645,6 +1761,32 @@ mod tests {
         assert!(text.contains("look at the service") && code == 0, "{text}");
         let (text, code) = say(&held(vec![probe("git.corp.example.com:22", false)]));
         assert!(text.contains("the VPN") && code == VPN_DOWN, "{text}");
+        // What answers around the tunnel is no evidence for it.
+        let mut around = probe("www.example.com", true);
+        around.via = Some("wlan0".into());
+        let (text, code) = say(&held(vec![around, probe("wiki.corp.example.com", false)]));
+        assert!(text.contains("the VPN") && code == VPN_DOWN, "{text}");
+        // DNS that is missing something is the VPN's, whether or not its
+        // probes get by without it.
+        for ok in [true, false] {
+            let mut pr = probe("git.corp.example.com:22", ok);
+            pr.lookup = !ok;
+            let (text, code) = say(&view(Report {
+                probes: vec![pr],
+                device: "tun0".into(),
+                dns_missing: vec!["zone corp.example.com".into()],
+                ..Default::default()
+            }));
+            assert!(
+                text.contains("zone corp.example.com") && code == VPN_DOWN,
+                "{text}"
+            );
+        }
+        // Nor is an answer nobody saw go through it.
+        let mut blind = held(vec![probe("wiki.corp.example.com", true)]);
+        blind.health = Health::Unchecked;
+        let (text, code) = say(&blind);
+        assert!(text.contains("cannot tell") && code == 0, "{text}");
         // No probes is no evidence.
         let (text, code) = say(&held(vec![]));
         assert!(text.contains("cannot confirm") && code == 0, "{text}");
@@ -1656,6 +1798,50 @@ mod tests {
         assert_eq!(say(&off).1, VPN_DOWN);
         let (text, _) = verdict("wiki.corp.example.com", &off, true, 0.0);
         assert!(text.contains("no network"), "{text}");
+    }
+
+    #[test]
+    fn how_a_connect_ends() {
+        let p = |phase, usable| ProfileView {
+            name: "work".into(),
+            phase,
+            usable,
+            reason: Some("the server refused the sign-in".into()),
+            ..Default::default()
+        };
+        assert_eq!(outcome(&p(Phase::Held, true)).unwrap().1, 0);
+        for phase in [Phase::Failed, Phase::Dropped, Phase::Stale, Phase::Off] {
+            let (text, code) = outcome(&p(phase, false)).unwrap();
+            assert_eq!(code, VPN_DOWN);
+            assert!(text.contains("refused the sign-in"), "{text}");
+        }
+        for phase in [Phase::Starting, Phase::SignIn, Phase::Held] {
+            assert_eq!(outcome(&p(phase, false)), None, "{phase:?}");
+        }
+    }
+
+    #[test]
+    fn the_default_profile_is_the_daemons() {
+        let mut s = Snapshot {
+            config_error: Some("unknown field `zone`".into()),
+            profiles: vec![ProfileView {
+                name: "work".into(),
+                default: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(default_of(&s).unwrap(), "work", "a typo changes nothing");
+        s.profiles.clear();
+        let e = default_of(&s).unwrap_err().to_string();
+        assert!(e.contains("unknown field"), "{e}");
+        s.config_error = None;
+        assert!(
+            default_of(&s)
+                .unwrap_err()
+                .to_string()
+                .contains("no profiles yet")
+        );
     }
 
     #[test]
@@ -1678,6 +1864,9 @@ mod tests {
                 command: s(&["curl", "-s", "--", "x"])
             }
         );
+        let n = parse_need(&s(&["--timeout=60", "--reason=a=b", "--", "x"])).unwrap();
+        assert_eq!((n.timeout, n.reason.as_str()), (60, "a=b"));
+        assert!(parse_need(&s(&["--timeout=soon", "--", "x"])).is_err());
         assert!(parse_need(&s(&["work"])).is_err());
         assert!(parse_need(&s(&["work", "--"])).is_err());
         assert!(parse_need(&s(&["--bogus", "--", "x"])).is_err());

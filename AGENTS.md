@@ -95,6 +95,10 @@ The repo is public; VPNs are not.
 
 - Never start openvpn3 just to ask it something: no manager call while
   nobody owns `net.openvpn.v3.sessions`.
+- The daemon and the drivers log with `log!`, never `eprintln!`: that panics
+  when the log cannot be written, and takes its thread with it.
+- Calls and signals are on separate D-Bus connections: anyone may fill a
+  signal queue, and a full one holds up every reply behind it.
 - Nothing may stall the bar stream. D-Bus calls have a 5 second timeout and
   run on helper or connection threads; probes and `session-start` run on
   their own threads; the lock that feeds the bar is held for memory work

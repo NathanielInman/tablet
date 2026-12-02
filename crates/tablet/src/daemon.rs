@@ -14,7 +14,7 @@
 
 use crate::driver::{self, Driver, Signal};
 use anyhow::{Result, anyhow};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ use tablet_core::checks::{self, Report};
 use tablet_core::config::Config;
 use tablet_core::model::{Ask, Entry, Phase, Red};
 use tablet_core::protocol::{Event, Reply, Request, SubKind};
-use tablet_core::state::{Effect, Model};
+use tablet_core::state::{Checking, Effect, Model};
 use tablet_core::transport::{Guard, Listener, Stream};
 use tablet_core::{now, paths};
 
@@ -53,6 +53,12 @@ struct State {
     refused_dns: HashMap<String, (String, String)>,
     /// Each profile's running `session-start`.
     children: HashMap<String, Running>,
+    /// Each profile's running check, by its number, and what it is of.
+    checking: HashMap<String, (u64, Checking)>,
+    checks: u64,
+    /// The desktop of whoever clicked last, for what is started on it: the
+    /// daemon may have been started somewhere without one.
+    desktop: BTreeMap<String, String>,
 }
 
 /// A `session-start` under way.
@@ -85,6 +91,8 @@ pub struct Daemon {
     driver: Box<dyn Driver>,
     dirty: Mutex<Dirty>,
     dirty_cv: Condvar,
+    /// The socket this daemon listens on, to notice that it is gone.
+    socket: Option<(u64, u64)>,
 }
 
 type Shared = Arc<Daemon>;
@@ -233,14 +241,20 @@ fn retire(st: &mut State) -> ! {
         b.send(&quit);
         b.finish();
     }
+    tablet_core::transport::leave();
     log!("tablet: exiting");
     std::process::exit(0)
 }
 
+/// No connect is under way, so exiting leaves nothing half done.
+fn idle(st: &State) -> bool {
+    st.children.is_empty() && !st.m.any_start()
+}
+
 /// Recomputes the snapshot and pushes whatever changed.
 fn refresh(d: &Shared, st: &mut State) {
-    // An upgrade waits for a start under way.
-    if st.children.is_empty() && paths::exe_replaced() {
+    // An upgrade waits for a start under way, and for what it ends first.
+    if idle(st) && paths::exe_replaced() {
         retire(st);
     }
     st.m.set_clock(now() - mono());
@@ -321,8 +335,14 @@ fn rescan(d: &Shared) {
             st.m.scan(read, scan, mono());
             refresh(d, &mut st);
         }
-        // Says nothing about which sessions exist: keep what is known.
-        Err(e) => log!("tablet: reading openvpn3's sessions: {e:#}"),
+        // Says nothing about which sessions exist: keep what is known, and
+        // the clocks going.
+        Err(e) => {
+            log!("tablet: reading openvpn3's sessions: {e:#}");
+            let mut st = d.lock();
+            st.m.scan_failed();
+            refresh(d, &mut st);
+        }
     }
 }
 
@@ -485,8 +505,18 @@ fn watcher(d: Shared) {
             refresh(&d, &mut st);
             d.cv.notify_all();
         }
+        if tablet_core::transport::socket_id() != d.socket {
+            let mut st = d.lock();
+            if idle(&st) {
+                log!("tablet: the socket is gone; nobody can reach this daemon");
+                retire(&mut st);
+            }
+        }
+        // Looked up before the lock: it reads files.
+        let offline = offline(&d);
         let busy = {
-            let st = d.lock();
+            let mut st = d.lock();
+            st.m.set_offline(offline);
             st.m.watching()
                 || st.m.snap.profiles.iter().any(|p| p.busy.is_some())
                 || !st.children.is_empty()
@@ -500,12 +530,74 @@ fn watcher(d: Shared) {
     }
 }
 
-/// Runs one profile's checks: its probes in parallel, then its DNS. Call
-/// it on a helper thread.
-fn run_checks(d: &Shared, profile: &str) -> Option<Report> {
-    let (p, session, device, timeout) = {
+/// This machine has no way out besides its tunnels.
+fn offline(d: &Shared) -> bool {
+    let tunnels: Vec<String> = d
+        .lock()
+        .m
+        .snap
+        .profiles
+        .iter()
+        .filter_map(|p| p.session.as_ref().map(|s| s.device.clone()))
+        .filter(|dev| !dev.is_empty())
+        .collect();
+    let tunnels: Vec<&str> = tunnels.iter().map(String::as_str).collect();
+    checks::offline(&tunnels)
+}
+
+/// A profile's check under way. Over when it is dropped, however it ends.
+struct Check<'a> {
+    d: &'a Shared,
+    profile: &'a str,
+    id: u64,
+}
+
+impl Drop for Check<'_> {
+    fn drop(&mut self) {
+        let mut st = self.d.lock();
+        if st
+            .checking
+            .get(self.profile)
+            .is_some_and(|c| c.0 == self.id)
+        {
+            st.checking.remove(self.profile);
+        }
+        self.d.cv.notify_all();
+    }
+}
+
+fn wait<'a>(d: &'a Shared, st: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+    d.cv.wait_timeout(st, Duration::from_secs(1))
+        .map(|(g, _)| g)
+        .unwrap_or_else(|e| e.into_inner().0)
+}
+
+/// Runs one profile's checks: its DNS, then its probes in parallel (their
+/// names are looked up with that DNS). One runs at a time: whoever asks for
+/// another meanwhile shares its answer, so one bad moment counts once. A
+/// tunnel that is not up is not checked: its names would be looked up, and
+/// its hosts called, outside of it. Call it on a helper thread.
+fn run_checks(d: &Shared, profile: &str) {
+    let (p, of, device, timeout, id) = {
         let mut st = d.lock();
-        let p = st.m.cfg.profile(profile)?.clone();
+        loop {
+            if !matches!(st.m.phase(profile), Phase::Held | Phase::Stale) {
+                return;
+            }
+            let Some((id, of)) = st.checking.get(profile).cloned() else {
+                break;
+            };
+            let same = of == st.m.check_of(profile);
+            while st.checking.get(profile).is_some_and(|c| c.0 == id) {
+                st = wait(d, st);
+            }
+            if same {
+                return;
+            }
+        }
+        let Some(p) = st.m.cfg.profile(profile).cloned() else {
+            return;
+        };
         let device =
             st.m.snap
                 .profile(profile)
@@ -513,40 +605,73 @@ fn run_checks(d: &Shared, profile: &str) -> Option<Report> {
                 .map(|s| s.device.clone())
                 .unwrap_or_default();
         let timeout = Duration::from_secs(st.m.cfg.checks.timeout);
-        let session = st.m.checking(profile);
+        let of = st.m.checking(profile);
+        st.checks += 1;
+        let id = st.checks;
+        st.checking.insert(profile.to_string(), (id, of.clone()));
         refresh(d, &mut st);
-        (p, session, device, timeout)
+        (p, of, device, timeout, id)
     };
+    let _under_way = Check { d, profile, id };
+    let mut r = Report::default();
+    if checks::is_interface(&device) {
+        r.device = device.clone();
+    } else if !device.is_empty() {
+        r.no_device = Some(device.clone());
+    }
+    if !device.is_empty() {
+        check_dns(d, &p, &device, &mut r);
+    }
     let handles: Vec<_> = p
         .probes
         .iter()
         .cloned()
         .map(|t| std::thread::spawn(move || checks::probe(&t, timeout)))
         .collect();
-    let probes = handles.into_iter().filter_map(|h| h.join().ok()).collect();
-    let mut r = Report {
-        at: now(),
-        probes,
-        // An interface that is not here (yet) proves nothing about a route.
-        device: if checks::is_interface(&device) {
-            device.clone()
-        } else {
-            String::new()
-        },
-        offline: checks::offline(),
-        ..Default::default()
-    };
-    if !device.is_empty() {
-        check_dns(d, &p, &device, &mut r);
-    }
+    r.probes = handles.into_iter().filter_map(|h| h.join().ok()).collect();
+    r.at = now();
+    r.offline = offline(d);
     let mut st = d.lock();
-    st.m.checked(profile, session.as_deref(), r.clone());
+    st.m.checked(profile, &of, r);
     refresh(d, &mut st);
-    Some(r)
+    check_again(d, &mut st, profile);
+}
+
+/// When a profile that was just checked is checked next: soon when that went
+/// badly, else every `checks.every` seconds.
+fn check_again(d: &Shared, st: &mut State, profile: &str) {
+    if !st.m.phase(profile).up() {
+        return;
+    }
+    let every = st.m.cfg.checks.every;
+    let shaky = st.m.snap.profile(profile).is_some_and(|v| {
+        v.phase == Phase::Stale
+            || v.health == checks::Health::Failing
+            || (v.phase == Phase::Held && !v.usable && v.checks.is_some())
+    });
+    let next = if shaky {
+        RECHECK
+    } else if every > 0 {
+        Duration::from_secs(every)
+    } else {
+        return;
+    };
+    let at = Instant::now() + next;
+    let due = st.due.entry(profile.to_string()).or_insert(at);
+    *due = (*due).min(at);
+    d.cv.notify_all();
 }
 
 /// The DNS half of a check.
 fn check_dns(d: &Shared, p: &tablet_core::config::Profile, device: &str, r: &mut Report) {
+    link_dns(d, p, device, r);
+    if r.dns_unknown.is_none() && !(p.dns.is_empty() && p.zones.is_empty()) {
+        // A perfect link nobody asks proves nothing.
+        r.dns_unknown = d.driver.resolver_unused();
+    }
+}
+
+fn link_dns(d: &Shared, p: &tablet_core::config::Profile, device: &str, r: &mut Report) {
     let dns = match d.driver.link_dns(device) {
         Ok(dns) => dns,
         Err(e) => {
@@ -619,33 +744,7 @@ fn checker(d: Shared) {
             }
         };
         for p in todo {
-            let up = d.lock().m.phase(&p).up();
-            if !up {
-                continue;
-            }
             run_checks(&d, &p);
-            // Next one.
-            let mut st = d.lock();
-            if st.m.phase(&p).up() {
-                let every = st.m.cfg.checks.every;
-                let shaky = st.m.snap.profile(&p).is_some_and(|v| {
-                    v.health == checks::Health::Failing || v.phase == Phase::Stale
-                });
-                let next = if shaky {
-                    Some(RECHECK)
-                } else if every > 0 {
-                    Some(Duration::from_secs(every))
-                } else {
-                    None
-                };
-                if let Some(n) = next {
-                    let at = Instant::now() + n;
-                    let e = st.due.entry(p).or_insert(at);
-                    if *e > at {
-                        *e = at;
-                    }
-                }
-            }
         }
     }
 }
@@ -766,6 +865,12 @@ fn launch(d: &Shared, profile: &str, only_if_off: bool) -> Result<()> {
     };
     let (id, old, paths) = {
         let mut st = d.lock();
+        if !st.m.known_at_all() {
+            // It may be up: a second one beside it is the last thing to do.
+            return Err(anyhow!(
+                "openvpn3 has not answered yet, so there is no telling what is connected"
+            ));
+        }
         let paths = st.m.paths_of(profile);
         let id = match st.m.begin_start(profile, only_if_off, mono()) {
             Ok(id) => id,
@@ -789,7 +894,11 @@ fn launch(d: &Shared, profile: &str, only_if_off: bool) -> Result<()> {
     for p in &paths {
         if let Err(e) = d.driver.disconnect(p) {
             rescan(d);
-            if d.lock().m.paths_of(profile).contains(p) {
+            let mut st = d.lock();
+            if st.m.paths_of(profile).contains(p) {
+                // It goes on, so it is what there is to show.
+                st.m.refused(profile);
+                drop(st);
                 return Err(failed(format!("{e:#}")));
             }
         }
@@ -827,13 +936,12 @@ fn spawn_start(d: &Shared, profile: &str, id: u64, launch: Launch) -> Result<()>
     c.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    // openvpn3 opens the browser for the sign-in.
+    c.envs(d.lock().desktop.clone());
+    let servers = Arc::new(remotes(&ovpn));
     let mut child = c
         .spawn()
         .map_err(|e| anyhow!("cannot run {program}: {e}"))?;
-    log!(
-        "tablet: {profile}: {program} session-start --config {}",
-        ovpn.display()
-    );
     let last = Arc::new(Mutex::new(String::new()));
     // What openvpn3 starts (the browser for the sign-in) keeps these pipes
     // open long after the CLI is done, and is none of the log's business.
@@ -851,9 +959,9 @@ fn spawn_start(d: &Shared, profile: &str, id: u64, launch: Launch) -> Result<()>
     .into_iter()
     .flatten()
     {
-        let (last, done) = (last.clone(), done.clone());
+        let (last, done, servers) = (last.clone(), done.clone(), servers.clone());
         let name = profile.to_string();
-        std::thread::spawn(move || follow(out, &name, &last, &done));
+        std::thread::spawn(move || follow(out, &name, &servers, &last, &done));
     }
     let child = Arc::new(Mutex::new(child));
     {
@@ -866,6 +974,10 @@ fn spawn_start(d: &Shared, profile: &str, id: u64, launch: Launch) -> Result<()>
             },
         );
     }
+    log!(
+        "tablet: {profile}: {program} session-start --config {}",
+        ovpn.display()
+    );
     let d2 = d.clone();
     let profile = profile.to_string();
     std::thread::spawn(move || {
@@ -923,16 +1035,29 @@ fn spawn_start(d: &Shared, profile: &str, id: u64, launch: Launch) -> Result<()>
     Ok(())
 }
 
+/// The servers an `.ovpn` file names.
+fn remotes(ovpn: &std::path::Path) -> Vec<String> {
+    use std::io::Read;
+    let mut text = vec![];
+    if let Ok(f) = std::fs::File::open(ovpn) {
+        let _ = f.take(1024 * 1024).read_to_end(&mut text);
+    }
+    tablet_core::openvpn::remotes(&String::from_utf8_lossy(&text))
+}
+
 /// Reads a `session-start`'s output to its end (a pipe nobody reads would
-/// kill it), and until it exits keeps its last line and logs it.
+/// kill it), and until it exits keeps its last line and logs it, without the
+/// `servers` it is about.
 fn follow(
     out: Box<dyn std::io::Read + Send>,
     profile: &str,
+    servers: &[String],
     last: &Mutex<String>,
     done: &std::sync::atomic::AtomicBool,
 ) {
     use std::io::Read;
     let mut redactor = tablet_core::text::Redactor::default();
+    let names: Vec<&str> = servers.iter().map(String::as_str).collect();
     let mut r = BufReader::new(out);
     loop {
         let mut line = vec![];
@@ -949,6 +1074,7 @@ fn follow(
         }
         // Sign-in pages carry one-time tokens: never log them.
         let shown = redactor.line(&String::from_utf8_lossy(&line));
+        let shown = tablet_core::text::hide_servers(&shown, &names);
         log!("tablet: {profile}: openvpn3: {shown}");
         let t = shown
             .trim()
@@ -1161,7 +1287,8 @@ fn ack(d: &Shared, profile: Option<String>) -> Result<String> {
         done.push(n.clone());
         // A failed session that lingers is cleared away.
         for p in &dead {
-            if d.driver.disconnect(p).is_err() {
+            if let Err(e) = d.driver.disconnect(p) {
+                log!("tablet: {n}: ending a dead session: {e:#}");
                 d.lock().m.refused(n);
             }
         }
@@ -1174,13 +1301,15 @@ fn ack(d: &Shared, profile: Option<String>) -> Result<String> {
     })
 }
 
-/// Runs a command detached, with its URL or command as the last argument.
-fn open_with(opener: &str, arg: &str) -> Result<()> {
+/// Runs a command detached on the desktop, with its URL or command as the
+/// last argument.
+fn open_with(d: &Shared, opener: &str, arg: &str) -> Result<()> {
     let w = words(opener);
     let (program, args) = w.split_first().ok_or_else(|| anyhow!("no opener set"))?;
     let mut c = std::process::Command::new(program);
     c.args(args)
         .arg(arg)
+        .envs(d.lock().desktop.clone())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -1199,7 +1328,7 @@ fn open_signin(d: &Shared, profile: Option<String>) -> Result<String> {
         };
         (name, url, st.m.cfg.openvpn3.opener.clone())
     };
-    open_with(&opener, &url)?;
+    open_with(d, &opener, &url)?;
     Ok(format!("opened {name}'s sign-in page"))
 }
 
@@ -1296,6 +1425,7 @@ fn sign_in_by_hand(d: &Shared) -> Result<String> {
         ));
     }
     open_with(
+        d,
         &cfg.doctor.terminal,
         &format!(
             "{openvpn3} session-auth && printf 'Auth request ID: ' && read -r id && {openvpn3} session-auth --auth-req \"$id\""
@@ -1327,7 +1457,8 @@ fn repair(d: &Shared) -> Result<String> {
         c.args(args).arg(&cmd);
         c
     };
-    c.stdin(std::process::Stdio::null());
+    c.stdin(std::process::Stdio::null())
+        .envs(d.lock().desktop.clone());
     if let Ok(f) = paths::open_log(&paths::daemon_log())
         && let Ok(f2) = f.try_clone()
     {
@@ -1347,7 +1478,7 @@ fn repair(d: &Shared) -> Result<String> {
 }
 
 /// Starts `tablet-board`, preferring the one installed next to `tablet`.
-fn spawn_board() {
+fn spawn_board(desktop: BTreeMap<String, String>) {
     let local = paths::exe()
         .as_ref()
         .and_then(|e| e.parent())
@@ -1357,7 +1488,7 @@ fn spawn_board() {
         .map(|p| p.into_os_string())
         .unwrap_or_else(|| "tablet-board".into());
     let mut cmd = std::process::Command::new(&bin);
-    cmd.stdin(std::process::Stdio::null());
+    cmd.stdin(std::process::Stdio::null()).envs(desktop);
     if let Ok(f) = paths::open_log(&paths::board_log())
         && let Ok(f2) = f.try_clone()
     {
@@ -1390,7 +1521,8 @@ fn to_board(st: &mut State, ev: Event) {
         .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
     {
         st.board_started = Some(Instant::now());
-        std::thread::spawn(spawn_board);
+        let desktop = st.desktop.clone();
+        std::thread::spawn(move || spawn_board(desktop));
     }
 }
 
@@ -1487,6 +1619,10 @@ fn handle(d: Shared, stream: Stream, guard: Guard) {
                 Reply::ok()
             }
             Request::BoardVisible { .. } => Reply::ok(),
+            Request::Desktop { vars } => {
+                d.lock().desktop = tablet_core::protocol::desktop_vars(vars);
+                Reply::ok()
+            }
             Request::Connect { profile } => result(connect(&d, profile)),
             Request::Disconnect { profile, session } => result(disconnect(
                 &d,
@@ -1609,6 +1745,19 @@ fn reload_config(d: &Shared) {
         return;
     }
     refresh(d, &mut st);
+    log!("tablet: reread the config");
+    // What is up is checked as the new config says.
+    let up: Vec<String> =
+        st.m.snap
+            .profiles
+            .iter()
+            .filter(|p| p.phase.up())
+            .map(|p| p.name.clone())
+            .collect();
+    for p in up {
+        st.due.insert(p, Instant::now());
+    }
+    d.cv.notify_all();
     drop(st);
     d.mark(|q| q.all = true);
 }
@@ -1641,18 +1790,33 @@ pub fn run() -> Result<i32> {
             resolved: HashMap::new(),
             refused_dns: HashMap::new(),
             children: HashMap::new(),
+            checking: HashMap::new(),
+            checks: 0,
+            desktop: BTreeMap::new(),
         }),
         cv: Condvar::new(),
         driver,
         dirty: Mutex::default(),
         dirty_cv: Condvar::new(),
+        socket: tablet_core::transport::socket_id(),
     });
     // Watch first, then scan, so nothing that changes in between is lost.
     {
         let d2 = d.clone();
         d.driver.watch(Arc::new(move |sig| on_signal(&d2, sig)));
     }
-    rescan(&d);
+    // An openvpn3 that hangs must not keep anybody waiting for the daemon.
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d2 = d.clone();
+        std::thread::spawn(move || {
+            rescan(&d2);
+            let _ = tx.send(());
+        });
+        if rx.recv_timeout(Duration::from_secs(1)).is_err() {
+            refresh(&d, &mut d.lock());
+        }
+    }
     for (name, f) in [
         ("watcher", watcher as fn(Shared)),
         ("reader", reader),

@@ -222,14 +222,19 @@ pub fn expand_command(c: &str) -> String {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Config, String> {
-        let c: Config =
+        let mut c: Config =
             toml::from_str(text).map_err(|e| e.to_string().trim().replace('\n', " "))?;
+        for p in &mut c.profiles {
+            p.name = p.name.trim().to_string();
+            p.ovpn = p.ovpn.trim().to_string();
+        }
         c.validate()?;
         Ok(c)
     }
 
     fn validate(&self) -> Result<(), String> {
         let mut seen = std::collections::BTreeSet::new();
+        let mut files = std::collections::BTreeMap::new();
         for p in &self.profiles {
             let name = p.name.trim();
             if name.is_empty() {
@@ -243,6 +248,26 @@ impl Config {
             }
             if p.ovpn.trim().is_empty() {
                 return Err(format!("profile `{name}` has no ovpn file"));
+            }
+            // The first would claim every session of the second.
+            if let Some(other) = files.insert(p.ovpn_path(), name.to_string()) {
+                return Err(format!(
+                    "profiles `{other}` and `{name}` have the same ovpn file"
+                ));
+            }
+            for z in &p.zones {
+                if z.trim().is_empty() {
+                    return Err(format!("profile `{name}` has an empty zone"));
+                }
+                if !z.is_ascii() {
+                    return Err(format!(
+                        "profile `{name}`: zone `{z}`: write an international name in its xn-- form"
+                    ));
+                }
+            }
+            for o in &p.outside {
+                crate::route::parse_outside(&o.host)
+                    .map_err(|e| format!("profile `{name}`: outside `{}`: {e}", o.host))?;
             }
             for probe in &p.probes {
                 crate::checks::parse_target(probe)
@@ -462,6 +487,30 @@ default = true
         assert!(work.owns(&crate::paths::home().join("work.ovpn").display().to_string()));
         assert!(!work.owns("/home/someone/other.ovpn"));
         assert!(!work.owns(""));
+    }
+
+    #[test]
+    fn what_could_never_work_is_an_error() {
+        let with = |extra: &str| {
+            Config::parse(&format!(
+                "[[profile]]\nname = \" work \"\novpn = \"~/work.ovpn\"\n{extra}"
+            ))
+        };
+        // A name that is written with spaces around it can still be named.
+        assert!(with("").unwrap().profile("work").is_some());
+        for bad in [
+            "zones = [\" \"]\n",
+            "zones = [\"b\u{fc}cher.example\"]\n",
+            "probes = [\"a b:22\"]\n",
+            "[[profile.outside]]\nhost = \"\"\n",
+            "[[profile.outside]]\nhost = \"https://pub.example.com/\"\n",
+            "[[profile.outside]]\nhost = \"pub.example.com:443\"\n",
+            "[[profile]]\nname = \"lab\"\novpn = \"~/work.ovpn\"\n",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+        assert!(with("zones = [\"~.\"]\n").is_ok());
+        assert!(with("[[profile.outside]]\nhost = \"*.pub.example.com.\"\n").is_ok());
     }
 
     #[test]

@@ -195,6 +195,9 @@ pub struct Snapshot {
     pub history: Vec<Entry>,
     /// openvpn3's session manager is running (it starts on demand).
     pub openvpn3: bool,
+    /// Nobody could read the sessions yet, so a profile without one may well
+    /// have one.
+    pub unknown: bool,
     pub config_error: Option<String>,
 }
 

@@ -86,6 +86,10 @@ the command, its directory and the reason; nothing connects until you
 click Connect.
 Exits 75 without running the command when you decline or nobody answers
 within the timeout (300 seconds).
+Both options may also be written with
+.BR = ,
+as in
+.BR \-\-timeout=60 .
 .TP
 .BR status " [" \-\-json ]
 Every profile, any session no profile claims, waiting requests and
@@ -103,7 +107,8 @@ failed, dropped, disconnected, broken, repaired.
 .BR doctor " [" \-\-repair ]
 Check the config, the profiles' files, openvpn3 and its libraries,
 systemd\-resolved, the polkit rule, the daemon, the compositor and the
-waybar config.
+waybar config with the files it includes.
+Exits 1 when one of them fails.
 With
 .B \-\-repair
 run
@@ -137,7 +142,7 @@ Exits 75 when another daemon is already running.
 Restart the daemon; the drawer starts on the next click.
 With
 .B \-\-force
-one that does not answer is ended first.
+one that does not answer, or whose socket is gone, is ended first.
 .TP
 .BR help " [" \fIcommand\fP ]
 The usage, or one command's part of it, as with
@@ -188,7 +193,7 @@ The bus openvpn3 is on.
 .SH EXIT STATUS
 0 on success, 1 on an error, 2 for a command line that makes no sense
 (nothing ran), 75 when the VPN is the problem
-.RB ( check ", " why ", " need )
+.RB ( check ", " why ", " need ", and " connect " and " reconnect " with " \-\-wait )
 or when a daemon is already running
 .RB ( daemon ).
 .SH SEE ALSO

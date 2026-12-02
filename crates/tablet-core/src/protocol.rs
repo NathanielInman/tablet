@@ -7,6 +7,7 @@ use crate::Anchor;
 use crate::model::Snapshot;
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
@@ -45,6 +46,12 @@ pub enum Request {
     /// The drawer reports whether it is on screen.
     BoardVisible {
         visible: bool,
+    },
+    /// The desktop the sender is on, for what the daemon starts there (the
+    /// drawer, a browser, a terminal): it may itself have been started
+    /// without one.
+    Desktop {
+        vars: BTreeMap<String, String>,
     },
     /// Starts a profile's session (`null`: the default profile).
     Connect {
@@ -112,6 +119,39 @@ pub enum Request {
     /// Stops the daemon and the drawer, for `tablet restart` and for
     /// replacing a daemon whose binary was upgraded.
     Quit,
+}
+
+/// What tells a program which desktop it is on. Nothing else of a client's
+/// environment is taken.
+const DESKTOP: [&str; 9] = [
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "XAUTHORITY",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_TYPE",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "HYPRLAND_INSTANCE_SIGNATURE",
+    "SWAYSOCK",
+    "NIRI_SOCKET",
+];
+
+/// The variables of those that say which desktop it is.
+pub fn desktop_vars(vars: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    vars.into_iter()
+        .filter(|(k, v)| DESKTOP.contains(&k.as_str()) && !v.is_empty() && !v.contains('\0'))
+        .collect()
+}
+
+/// This process's desktop, when it is on one.
+pub fn desktop() -> Option<Request> {
+    let vars = desktop_vars(
+        DESKTOP
+            .iter()
+            .filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?)))
+            .collect(),
+    );
+    vars.contains_key("WAYLAND_DISPLAY")
+        .then_some(Request::Desktop { vars })
 }
 
 fn default_ask_timeout() -> u64 {
@@ -251,18 +291,70 @@ fn exchange(mut s: crate::transport::Stream, req: &Request) -> Result<Reply> {
     serde_json::from_str(&out).map_err(|e| anyhow!("bad reply from daemon: {e}"))
 }
 
-/// Subscribes and yields raw lines until the daemon goes away.
-pub fn subscribe_raw(kind: SubKind) -> Result<impl Iterator<Item = std::io::Result<String>>> {
+/// A subscription's stream.
+fn subscribed(kind: SubKind) -> Result<crate::transport::Stream> {
     let mut s = crate::transport::connect()?;
     let mut line = serde_json::to_string(&Request::Subscribe { kind })?;
     line.push('\n');
     s.write_all(line.as_bytes())?;
-    Ok(BufReader::new(s).lines())
+    Ok(s)
+}
+
+/// What a [`Lines`] has next.
+#[derive(Debug, PartialEq)]
+pub enum Next {
+    Line(String),
+    /// Nothing came for a while. A daemon with nothing to say is quiet, and
+    /// so is one that hangs.
+    Quiet,
+    /// The daemon went away.
+    End,
+}
+
+/// A subscription's lines, and the silences between them.
+pub struct Lines {
+    reader: BufReader<crate::transport::Stream>,
+    /// What came of a line so far.
+    part: Vec<u8>,
+}
+
+impl Lines {
+    fn new(s: crate::transport::Stream, quiet: Duration) -> std::io::Result<Lines> {
+        s.set_read_timeout(Some(quiet))?;
+        Ok(Lines {
+            reader: BufReader::new(s),
+            part: vec![],
+        })
+    }
+
+    pub fn next_line(&mut self) -> Next {
+        match self.reader.read_until(b'\n', &mut self.part) {
+            Ok(_) if self.part.ends_with(b"\n") => {
+                let line = std::mem::take(&mut self.part);
+                Next::Line(String::from_utf8_lossy(&line).trim_end().to_string())
+            }
+            Ok(_) => Next::End,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                Next::Quiet
+            }
+            Err(_) => Next::End,
+        }
+    }
+}
+
+/// Subscribes to the bar's lines, saying so when none came for `quiet`.
+pub fn subscribe_bar(quiet: Duration) -> Result<Lines> {
+    Ok(Lines::new(subscribed(SubKind::Bar)?, quiet)?)
 }
 
 /// Subscribes and yields parsed events.
 pub fn subscribe(kind: SubKind) -> Result<impl Iterator<Item = Result<Event>>> {
-    Ok(subscribe_raw(kind)?.map(|l| {
+    Ok(BufReader::new(subscribed(kind)?).lines().map(|l| {
         let l = l?;
         serde_json::from_str::<Event>(&l).map_err(|e| anyhow!("bad event: {e}"))
     }))
@@ -301,6 +393,36 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn silence_is_told_from_the_end() {
+        let (a, mut b) = crate::transport::pair().unwrap();
+        let mut lines = Lines::new(a, Duration::from_millis(60)).unwrap();
+        assert_eq!(lines.next_line(), Next::Quiet);
+        b.write_all(b"half a ").unwrap();
+        assert_eq!(lines.next_line(), Next::Quiet);
+        b.write_all(b"line\nnext\n").unwrap();
+        assert_eq!(lines.next_line(), Next::Line("half a line".into()));
+        assert_eq!(lines.next_line(), Next::Line("next".into()));
+        drop(b);
+        assert_eq!(lines.next_line(), Next::End);
+    }
+
+    #[test]
+    fn only_the_desktop_is_taken_from_a_client() {
+        let vars = [
+            ("WAYLAND_DISPLAY", "wayland-1"),
+            ("DISPLAY", ""),
+            ("LD_PRELOAD", "/tmp/x.so"),
+            ("PATH", "/tmp"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let kept = desktop_vars(vars.into_iter().collect());
+        assert_eq!(
+            kept.into_iter().collect::<Vec<_>>(),
+            vec![("WAYLAND_DISPLAY".to_string(), "wayland-1".to_string())]
+        );
     }
 
     #[test]

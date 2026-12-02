@@ -27,6 +27,12 @@ pub fn parse_target(s: &str) -> Result<(String, u16), String> {
     if s.contains("://") || s.contains('/') {
         return Err("a probe is host:port, not a URL or a path".into());
     }
+    if s.contains(char::is_whitespace) {
+        return Err("there is a space in it".into());
+    }
+    if !s.is_ascii() {
+        return Err("write an international name in its xn-- form".into());
+    }
     if let Some(rest) = s.strip_prefix('[') {
         let (host, after) = rest.split_once(']').ok_or("no closing ]")?;
         let port = match after.strip_prefix(':') {
@@ -34,6 +40,11 @@ pub fn parse_target(s: &str) -> Result<(String, u16), String> {
             None if after.is_empty() => 443,
             None => return Err("text after ]".into()),
         };
+        // `fe80::1%eth0` names the interface too.
+        let ip = host.split('%').next().unwrap_or(host);
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!("`{host}` is not an IPv6 address"));
+        }
         return Ok((host.to_string(), port));
     }
     match s.rsplit_once(':') {
@@ -47,7 +58,8 @@ pub fn parse_target(s: &str) -> Result<(String, u16), String> {
             Ok((host.to_string(), port))
         }
         // A bare IPv6 address.
-        Some(_) => Ok((s.to_string(), 443)),
+        Some(_) if s.parse::<std::net::Ipv6Addr>().is_ok() => Ok((s.to_string(), 443)),
+        Some(_) => Err("more than one port".into()),
         None => Ok((s.to_string(), 443)),
     }
 }
@@ -65,12 +77,24 @@ pub struct Probe {
     pub error: Option<String>,
     /// The interface it went out of, when that could be told.
     pub via: Option<String>,
+    /// It failed at looking its name up, so nothing was sent to the host.
+    pub lookup: bool,
 }
 
 impl Probe {
     /// It answered, but not through `device`.
     pub fn bypasses(&self, device: &str) -> bool {
-        self.ok && !device.is_empty() && self.via.as_deref().is_some_and(|v| v != device)
+        self.ok && self.around(device)
+    }
+
+    /// It would not have gone through `device`, whatever came of it.
+    fn around(&self, device: &str) -> bool {
+        !device.is_empty() && self.via.as_deref().is_some_and(|v| v != device)
+    }
+
+    /// Its host is a name, which something had to look up.
+    fn by_name(&self) -> bool {
+        parse_target(&self.target).is_ok_and(|(h, _)| h.parse::<IpAddr>().is_err())
     }
 }
 
@@ -103,11 +127,13 @@ pub fn probe(target: &str, timeout: Duration) -> Probe {
                 Ok(Ok(a)) if !a.is_empty() => a,
                 Ok(_) => {
                     out.error = Some("no address (the name did not resolve)".into());
+                    out.lookup = true;
                     out.ms = start.elapsed().as_millis() as u64;
                     return out;
                 }
                 Err(_) => {
                     out.error = Some("timed out looking up the name".into());
+                    out.lookup = true;
                     out.ms = start.elapsed().as_millis() as u64;
                     return out;
                 }
@@ -211,31 +237,35 @@ fn interfaces() -> Vec<(String, IpAddr)> {
 }
 
 /// Whether this machine has no way out: no default route (or the halves of
-/// one that a full tunnel sets) in the kernel's tables. Says nothing on
-/// systems without `/proc`.
-pub fn offline() -> bool {
+/// one that a full tunnel sets) in the kernel's tables, leaving out those of
+/// the `tunnels` themselves, which lead nowhere without one under them. Says
+/// nothing on systems without `/proc`.
+pub fn offline(tunnels: &[&str]) -> bool {
     let (Ok(v4), v6) = (
         std::fs::read_to_string("/proc/net/route"),
         std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default(),
     ) else {
         return false;
     };
-    !has_default(&v4, &v6)
+    !has_default(&v4, &v6, tunnels)
 }
 
-/// A default route in `/proc/net/route` or `/proc/net/ipv6_route`.
-pub fn has_default(v4: &str, v6: &str) -> bool {
+/// A default route in `/proc/net/route` or `/proc/net/ipv6_route` that is
+/// not one of the `tunnels`' own.
+pub fn has_default(v4: &str, v6: &str, tunnels: &[&str]) -> bool {
     let four = v4.lines().skip(1).any(|l| {
         let f: Vec<&str> = l.split_whitespace().collect();
         // Destination 0.0.0.0 with mask 0.0.0.0, or 0.0.0.0/1.
-        f.get(1) == Some(&"00000000") && matches!(f.get(7), Some(&"00000000") | Some(&"00000080"))
+        f.get(1) == Some(&"00000000")
+            && matches!(f.get(7), Some(&"00000000") | Some(&"00000080"))
+            && f.first().is_some_and(|i| !tunnels.contains(i))
     });
     // The loopback's own ::/0 is the kernel's "unreachable" entry.
     let six = v6.lines().any(|l| {
         let f: Vec<&str> = l.split_whitespace().collect();
         f.first().is_some_and(|d| d.bytes().all(|b| b == b'0'))
             && f.get(1) == Some(&"00")
-            && f.last().is_some_and(|i| *i != "lo")
+            && f.last().is_some_and(|i| *i != "lo" && !tunnels.contains(i))
     });
     four || six
 }
@@ -264,6 +294,9 @@ pub struct Dns {
     /// them.
     pub domains: Vec<String>,
     pub default_route: Option<bool>,
+    /// `(interface, domain)` of the domains other links have: a longer one
+    /// there takes the names under it away from this link.
+    pub others: Vec<(String, String)>,
 }
 
 impl Dns {
@@ -304,7 +337,24 @@ impl Dns {
             servers,
             domains,
             default_route: p.get("DefaultRoute").and_then(Value::as_bool),
+            others: vec![],
         }
+    }
+
+    /// The domains of links other than `ifindex`, from the resolve1 manager's
+    /// `Domains` (`a(isb)`): `(ifindex, domain)`. Index 0 is the global ones.
+    pub fn other_domains(domains: &crate::openvpn::Value, ifindex: i32) -> Vec<(i32, String)> {
+        use crate::openvpn::Value;
+        domains
+            .as_list()
+            .iter()
+            .filter_map(|e| {
+                let l = e.as_list();
+                let at = l.first()?.as_i64()? as i32;
+                let name = l.get(1).and_then(Value::as_str)?;
+                (at != ifindex && at != 0).then(|| (at, name.to_string()))
+            })
+            .collect()
     }
 
     /// What is missing compared with what the profile expects; empty when
@@ -328,18 +378,40 @@ impl Dns {
         }
         for z in zones {
             let z = crate::route::bare(z);
-            if !z.is_empty() && !self.covers(&z) {
-                out.push(format!("zone {z}"));
+            if z.is_empty() || self.covers(&z) {
+                continue;
             }
+            out.push(match self.taken(&z) {
+                Some(link) if self.reach(&z).is_some() => format!("zone {z} ({link} has it)"),
+                _ => format!("zone {z}"),
+            });
         }
         out
     }
 
     /// Names under `zone` are looked up on this link.
     fn covers(&self, zone: &str) -> bool {
+        self.reach(zone).is_some() && self.taken(zone).is_none()
+    }
+
+    /// How specific this link's best domain over `zone` is; systemd-resolved
+    /// asks the link with the most labels in common.
+    fn reach(&self, zone: &str) -> Option<usize> {
         self.domains
             .iter()
-            .any(|d| is_root(d) || crate::route::under(zone, d))
+            .filter_map(|d| reach(zone, d, d.starts_with('~')))
+            .max()
+    }
+
+    /// The other link that is asked about `zone` instead of this one.
+    fn taken(&self, zone: &str) -> Option<&str> {
+        let ours = self.reach(zone).unwrap_or(0);
+        self.others
+            .iter()
+            .filter_map(|(link, d)| Some((link, reach(zone, d, true)?)))
+            .max_by_key(|(_, n)| *n)
+            .filter(|(_, n)| *n > ours)
+            .map(|(link, _)| link.as_str())
     }
 
     /// What to set on the link for a profile: nothing unless it says
@@ -369,6 +441,12 @@ impl Dns {
             .collect();
         for z in zones.iter().map(|z| crate::route::bare(z)) {
             if !z.is_empty() && !self.covers(&z) {
+                // resolved spells the root domain `.`.
+                let z = if z == crate::route::ROOT {
+                    ".".into()
+                } else {
+                    z
+                };
                 domains.push((z, true));
             }
         }
@@ -376,9 +454,41 @@ impl Dns {
     }
 }
 
-/// `~.`, the routing-only domain everything is under.
-fn is_root(domain: &str) -> bool {
-    domain.starts_with('~') && domain.trim_start_matches('~').trim_matches('.').is_empty()
+/// How many labels `domain` has when names under `zone` are looked up where
+/// it is set. The root domain covers everything, and only as a routing one.
+fn reach(zone: &str, domain: &str, routing: bool) -> Option<usize> {
+    let bare = domain.trim_start_matches('~').trim_matches('.');
+    if bare.is_empty() {
+        return routing.then_some(0);
+    }
+    crate::route::under(zone, bare).then(|| bare.split('.').count())
+}
+
+/// Why programs do not ask systemd-resolved, when they do not: by its
+/// `ResolvConfMode`, `/etc/resolv.conf` and `/etc/nsswitch.conf`.
+pub fn resolver_unused(mode: &str, resolv_conf: &str, nsswitch: &str) -> Option<String> {
+    if matches!(mode, "stub" | "static") {
+        return None;
+    }
+    let words = |line: &str| -> Vec<String> {
+        line.split('#')
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(String::from)
+            .collect()
+    };
+    let by_nss = nsswitch
+        .lines()
+        .map(words)
+        .any(|w| w.first().is_some_and(|k| k == "hosts:") && w.iter().any(|s| s == "resolve"));
+    let by_stub = resolv_conf.lines().map(words).any(|w| {
+        w.first().is_some_and(|k| k == "nameserver")
+            && w.get(1)
+                .is_some_and(|a| a == "127.0.0.53" || a == "127.0.0.54")
+    });
+    (!by_nss && !by_stub)
+        .then(|| "/etc/resolv.conf names other resolvers than systemd-resolved".into())
 }
 
 pub fn ip_from_bytes(b: &[u8]) -> Option<IpAddr> {
@@ -412,6 +522,9 @@ pub struct Report {
     pub dns_unknown: Option<String>,
     /// The tunnel's interface, when it exists here.
     pub device: String,
+    /// The interface openvpn3 says the tunnel has, when there is no such
+    /// interface here with an address: nothing can go through it.
+    pub no_device: Option<String>,
     /// This machine had no default route.
     pub offline: bool,
 }
@@ -427,7 +540,7 @@ pub enum Health {
     Good,
     /// This machine has no network, so the probes say nothing.
     Offline,
-    /// Every probe failed, but not twice yet.
+    /// No probe answered through the tunnel, but not twice yet.
     Failing,
     /// Some probes failed.
     Partial,
@@ -468,13 +581,20 @@ impl Health {
         match self {
             Health::Unchecked | Health::Good => None,
             Health::Offline => Some("this machine has no network (no default route)".into()),
-            Health::Failing => Some("no probe answered; checking again".into()),
-            Health::Partial => Some(format!("{} did not answer", list(&|p| !p.ok))),
-            Health::Bypassed => Some(format!(
-                "{} answered, but not through {}",
-                list(&|p| p.bypasses(&r.device)),
+            Health::Failing if r.failed() < r.probes.len() => Some(format!(
+                "nothing answered through {}; checking again",
                 r.device
             )),
+            Health::Failing => Some("no probe answered; checking again".into()),
+            Health::Partial => Some(format!("{} did not answer", list(&|p| !p.ok))),
+            Health::Bypassed => Some(match &r.no_device {
+                Some(d) => format!("there is no interface {d} for anything to go through"),
+                None => format!(
+                    "{} answered, but not through {}",
+                    list(&|p| p.bypasses(&r.device)),
+                    r.device
+                ),
+            }),
             Health::Dns => Some(format!("DNS is missing {}", r.dns_missing.join(", "))),
         }
     }
@@ -484,24 +604,51 @@ impl Report {
     pub fn health(&self) -> Health {
         if self.probes.iter().any(|p| !p.ok) && self.offline {
             Health::Offline
+        } else if !self.dns_missing.is_empty() && self.all_failed() && self.only_lookups() {
+            // The names cannot be looked up, so nothing was asked of the
+            // tunnel.
+            Health::Dns
         } else if self.all_failed() {
             Health::Failing
+        } else if self.no_device.is_some() || (!self.probes.is_empty() && !self.answered()) {
+            Health::Bypassed
         } else if self.failed() > 0 {
             Health::Partial
-        } else if !self.probes.is_empty() && self.probes.iter().all(|p| p.bypasses(&self.device)) {
-            Health::Bypassed
         } else if !self.dns_missing.is_empty() {
             Health::Dns
-        } else if self.probes.is_empty() {
+        } else if self.probes.is_empty() || self.device.is_empty() {
+            // Nothing to prove it with, or no telling what went through it.
+            Health::Unchecked
+        } else if self.dns_unknown.is_some() && !self.probes.iter().any(Probe::by_name) {
+            // Nobody knows where names are looked up, and nothing that
+            // answered needed one.
             Health::Unchecked
         } else {
             Health::Good
         }
     }
 
-    /// Probes ran and every one failed.
+    /// A probe answered, and not around the tunnel.
+    pub fn answered(&self) -> bool {
+        self.probes.iter().any(|p| p.ok && !p.around(&self.device))
+    }
+
+    /// Nothing answered through the tunnel, and something that would have
+    /// gone through it failed.
     pub fn all_failed(&self) -> bool {
-        !self.probes.is_empty() && self.probes.iter().all(|p| !p.ok)
+        !self.answered() && self.through().next().is_some()
+    }
+
+    /// The probes that failed and would have gone through the tunnel.
+    fn through(&self) -> impl Iterator<Item = &Probe> {
+        self.probes
+            .iter()
+            .filter(|p| !p.ok && !p.around(&self.device))
+    }
+
+    /// Every one of those failed at its name.
+    fn only_lookups(&self) -> bool {
+        self.through().all(|p| p.lookup)
     }
 
     pub fn failed(&self) -> usize {
@@ -568,6 +715,17 @@ mod tests {
         assert!(e.contains("host:port"), "{e}");
         assert!(parse_target(":22").is_err());
         assert!(parse_target("").is_err());
+        // Accepted, these could never answer.
+        for bad in [
+            "git.corp.example.com:22:33",
+            "[]:22",
+            "[nope]:22",
+            "a b:22",
+            "b\u{fc}cher.example:443",
+        ] {
+            assert!(parse_target(bad).is_err(), "{bad}");
+        }
+        assert!(parse_target("[fe80::1%eth0]:22").is_ok());
     }
 
     #[test]
@@ -623,7 +781,7 @@ mod tests {
         let dns = |domains: &[&str]| Dns {
             servers: strings(&["10.8.0.2"]),
             domains: strings(domains),
-            default_route: None,
+            ..Default::default()
         };
         let zone = strings(&["*.corp.example.com"]);
         assert!(dns(&["~."]).missing(&[], &zone).is_empty(), "full tunnel");
@@ -637,6 +795,74 @@ mod tests {
         let mut none = dns(&["~corp.example.com"]);
         none.servers.clear();
         assert_eq!(none.missing(&[], &zone), vec!["any resolver"]);
+        // Everything through the tunnel is a zone like any other.
+        let all = strings(&["~."]);
+        assert!(dns(&["~."]).missing(&[], &all).is_empty());
+        assert_eq!(
+            dns(&["~corp.example.com"]).missing(&[], &all),
+            vec!["zone ~."]
+        );
+        assert_eq!(
+            dns(&[]).with(&[], &all).1,
+            vec![(".".to_string(), true)],
+            "as resolved spells it"
+        );
+    }
+
+    #[test]
+    fn who_asks_systemd_resolved() {
+        let other = "nameserver 198.51.100.7\n";
+        let files = "hosts: files dns\n";
+        assert_eq!(resolver_unused("stub", other, files), None);
+        assert_eq!(
+            resolver_unused("foreign", "nameserver 127.0.0.53 # by hand\n", files),
+            None
+        );
+        assert_eq!(
+            resolver_unused("uplink", other, "hosts: mymachines resolve files dns\n"),
+            None
+        );
+        for mode in ["foreign", "uplink", "missing"] {
+            assert!(resolver_unused(mode, other, files).is_some(), "{mode}");
+            assert!(
+                resolver_unused(mode, "# nameserver 127.0.0.53\n", "#hosts: resolve\n").is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn a_longer_domain_on_another_link_takes_the_names() {
+        let mut d = Dns {
+            servers: strings(&["10.8.0.2"]),
+            domains: strings(&["~example.com"]),
+            others: vec![("wlan0".into(), "corp.example.com".into())],
+            ..Default::default()
+        };
+        let zone = strings(&["corp.example.com"]);
+        assert_eq!(
+            d.missing(&[], &zone),
+            vec!["zone corp.example.com (wlan0 has it)"]
+        );
+        // As long as that one, both are asked.
+        let (_, domains) = d.with(&[], &zone);
+        assert!(domains.contains(&("corp.example.com".to_string(), true)));
+        d.domains.push("~corp.example.com".into());
+        assert!(d.missing(&[], &zone).is_empty());
+        d.domains = strings(&["~example.com"]);
+        d.others = vec![("wlan0".into(), ".".into())];
+        assert!(d.missing(&[], &zone).is_empty());
+        let isb = crate::openvpn::typed(
+            "a(isb)",
+            &serde_json::json!([
+                [2, "lan.example.net", false],
+                [5, "corp.example.com", true],
+                [0, "global.example.org", false]
+            ]),
+        );
+        assert_eq!(
+            Dns::other_domains(&isb, 5),
+            vec![(2, "lan.example.net".to_string())]
+        );
     }
 
     #[test]
@@ -664,6 +890,7 @@ mod tests {
             servers: strings(&["10.8.0.2", "10.8.0.3"]),
             domains: strings(&["~example.com", "eng.example.net"]),
             default_route: Some(true),
+            others: vec![],
         };
         let (servers, domains) = have.with(
             &strings(&["10.8.0.3", "10.8.0.9"]),
@@ -742,7 +969,50 @@ mod tests {
                 .unwrap()
                 .contains("not through tun0")
         );
-        assert_eq!(of(vec![around, good.clone()]).health(), Health::Good);
+        assert_eq!(
+            of(vec![around.clone(), good.clone()]).health(),
+            Health::Good
+        );
+        // What answers around the tunnel says nothing for it.
+        let r = of(vec![around.clone(), probe_of(false, Some("tun0"))]);
+        assert_eq!(r.health(), Health::Failing);
+        assert!(r.health().describe(&r).unwrap().contains("through tun0"));
+        // Nor does what fails around it say anything against it.
+        assert_eq!(
+            of(vec![around.clone(), probe_of(false, Some("wlan0"))]).health(),
+            Health::Bypassed
+        );
+        // An interface that is not there carries nothing.
+        let mut r = of(vec![around]);
+        r.device = String::new();
+        r.no_device = Some("tun0".into());
+        assert_eq!(r.health(), Health::Bypassed);
+        assert!(
+            r.health()
+                .describe(&r)
+                .unwrap()
+                .contains("no interface tun0")
+        );
+        // And with no interface named, nobody can tell.
+        let mut r = of(vec![good.clone()]);
+        r.device = String::new();
+        assert_eq!(r.health(), Health::Unchecked);
+        // Names nobody can look up are the DNS's fault, when it is missing
+        // something.
+        let mut name = probe_of(false, None);
+        name.lookup = true;
+        let mut r = of(vec![name]);
+        assert_eq!(r.health(), Health::Failing);
+        r.dns_missing = vec!["zone corp.example.com".into()];
+        assert_eq!(r.health(), Health::Dns);
+        assert!(!r.answered());
+        // DNS nobody could look at: an answer by name vouches for it, one
+        // by address does not.
+        let mut r = of(vec![good.clone()]);
+        r.dns_unknown = Some("systemd-resolved is not running".into());
+        assert_eq!(r.health(), Health::Good);
+        r.probes[0].target = "10.8.0.5:443".into();
+        assert_eq!(r.health(), Health::Unchecked);
         let mut r = of(vec![good]);
         r.dns_missing = vec!["zone corp.example.com".into()];
         assert_eq!(r.health(), Health::Dns);
@@ -757,13 +1027,21 @@ mod tests {
         let lan = "wlan0 0000A8C0 00000000 0001 0 0 600 00FFFFFF 0 0 0\n";
         let default = "wlan0 00000000 0101A8C0 0003 0 0 600 00000000 0 0 0\n";
         let half = "tun0 00000000 0100080A 0003 0 0 0 00000080 0 0 0\n";
-        assert!(!has_default(&format!("{head}{lan}"), ""));
-        assert!(has_default(&format!("{head}{lan}{default}"), ""));
-        assert!(has_default(&format!("{head}{half}"), ""));
+        assert!(!has_default(&format!("{head}{lan}"), "", &[]));
+        assert!(has_default(&format!("{head}{lan}{default}"), "", &[]));
+        assert!(has_default(&format!("{head}{half}"), "", &[]));
+        // The tunnel's own halves are no way out.
+        assert!(!has_default(&format!("{head}{half}"), "", &["tun0"]));
+        assert!(has_default(
+            &format!("{head}{half}{default}"),
+            "",
+            &["tun0"]
+        ));
         let zero = "00000000000000000000000000000000";
         let six = |dev: &str| format!("{zero} 00 {zero} 00 {zero} 00000400 1 0 00000003 {dev}\n");
-        assert!(!has_default(head, &six("lo")));
-        assert!(has_default(head, &six("wlan0")));
+        assert!(!has_default(head, &six("lo"), &[]));
+        assert!(has_default(head, &six("wlan0"), &[]));
+        assert!(!has_default(head, &six("tun0"), &["tun0"]));
     }
 
     #[cfg(target_os = "linux")]

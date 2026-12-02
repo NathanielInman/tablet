@@ -10,7 +10,7 @@ use crate::text::{escape, span};
 /// The lamp's state and the word beside its glyph, most urgent first: a
 /// request waiting on you, a sign-in, something red, openvpn3 broken, a
 /// stale tunnel, one on its way up, a held one its checks find fault with, a
-/// config that cannot be used, a held one that works, one nothing proves,
+/// openvpn3 that has not answered yet, a config that cannot be used, a held one that works, one nothing proves,
 /// nothing.
 pub fn lamp(s: &Snapshot) -> (&'static str, &'static str) {
     let any = |ph: Phase| s.profiles.iter().any(|p| p.phase == ph);
@@ -36,6 +36,8 @@ pub fn lamp(s: &Snapshot) -> (&'static str, &'static str) {
         ("connecting", "\u{2026}")
     } else if let Some(h) = held.iter().find(|h| h.degraded()) {
         ("degraded", h.word())
+    } else if s.unknown {
+        ("offline", "")
     } else if s.config_error.is_some() {
         ("degraded", "config")
     } else if held.contains(&Health::Good) {

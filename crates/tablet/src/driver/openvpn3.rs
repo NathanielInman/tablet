@@ -251,6 +251,10 @@ impl Driver for Openvpn3 {
         dbus::set_link_dns(&self.conn, device, servers, domains)
     }
 
+    fn resolver_unused(&self) -> Option<String> {
+        dbus::resolver_unused(&self.conn)
+    }
+
     fn examine(&self, cfg: &DoctorConfig, now: f64) -> Doctor {
         doctor::examine(cfg, now)
     }
