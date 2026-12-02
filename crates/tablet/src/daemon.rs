@@ -182,7 +182,7 @@ fn append_history(e: &Entry) {
     {
         let _ = writeln!(f, "{line}");
     }
-    eprintln!(
+    log!(
         "tablet: {}{}{}",
         if e.profile.is_empty() {
             String::new()
@@ -214,7 +214,7 @@ fn keep_red(red: &[Red]) {
         std::fs::rename(&tmp, paths::red_file())
     };
     if let Err(e) = write() {
-        eprintln!("tablet: remembering what is red: {e}");
+        log!("tablet: remembering what is red: {e}");
     }
 }
 
@@ -233,7 +233,7 @@ fn retire(st: &mut State) -> ! {
         b.send(&quit);
         b.finish();
     }
-    eprintln!("tablet: exiting");
+    log!("tablet: exiting");
     std::process::exit(0)
 }
 
@@ -276,7 +276,7 @@ fn carry_out(d: &Shared, st: &mut State, effects: Vec<Effect>) {
                 let d = d.clone();
                 std::thread::spawn(move || {
                     if let Err(e) = d.driver.disconnect(&path) {
-                        eprintln!("tablet: ending a cancelled session: {e:#}");
+                        log!("tablet: ending a cancelled session: {e:#}");
                     }
                     rescan(&d);
                 });
@@ -322,7 +322,7 @@ fn rescan(d: &Shared) {
             refresh(d, &mut st);
         }
         // Says nothing about which sessions exist: keep what is known.
-        Err(e) => eprintln!("tablet: reading openvpn3's sessions: {e:#}"),
+        Err(e) => log!("tablet: reading openvpn3's sessions: {e:#}"),
     }
 }
 
@@ -468,7 +468,7 @@ fn watcher(d: Shared) {
         let slept = (now_clocks.0 - last.0) - (now_clocks.1 - last.1);
         last = now_clocks;
         if slept > 10.0 {
-            eprintln!("tablet: resumed after {:.0}s asleep; checking", slept);
+            log!("tablet: resumed after {:.0}s asleep; checking", slept);
             let mut st = d.lock();
             let up: Vec<String> =
                 st.m.snap
@@ -830,7 +830,7 @@ fn spawn_start(d: &Shared, profile: &str, id: u64, launch: Launch) -> Result<()>
     let mut child = c
         .spawn()
         .map_err(|e| anyhow!("cannot run {program}: {e}"))?;
-    eprintln!(
+    log!(
         "tablet: {profile}: {program} session-start --config {}",
         ovpn.display()
     );
@@ -949,7 +949,7 @@ fn follow(
         }
         // Sign-in pages carry one-time tokens: never log them.
         let shown = redactor.line(&String::from_utf8_lossy(&line));
-        eprintln!("tablet: {profile}: openvpn3: {shown}");
+        log!("tablet: {profile}: openvpn3: {shown}");
         let t = shown
             .trim()
             .trim_start_matches("** ERROR **")
@@ -1336,11 +1336,11 @@ fn repair(d: &Shared) -> Result<String> {
     let mut child = c
         .spawn()
         .map_err(|e| anyhow!("cannot run the repair: {e}"))?;
-    eprintln!("tablet: repairing openvpn3: {cmd}");
+    log!("tablet: repairing openvpn3: {cmd}");
     let d = d.clone();
     std::thread::spawn(move || {
         let s = child.wait();
-        eprintln!("tablet: repair finished: {s:?}");
+        log!("tablet: repair finished: {s:?}");
         examine(&d);
     });
     Ok(format!("running {cmd}"))
@@ -1369,7 +1369,7 @@ fn spawn_board() {
                 let _ = child.wait();
             });
         }
-        Err(e) => eprintln!("tablet: cannot start {}: {e}", bin.to_string_lossy()),
+        Err(e) => log!("tablet: cannot start {}: {e}", bin.to_string_lossy()),
     }
 }
 
@@ -1589,7 +1589,7 @@ fn reload_config(d: &Shared) {
     let cfg = match read {
         Ok(c) => c.unwrap_or_default(),
         Err(e) => {
-            eprintln!("tablet: {e}");
+            log!("tablet: {e}");
             let mut st = d.lock();
             st.m.config_broken(e);
             refresh(d, &mut st);
@@ -1617,7 +1617,7 @@ pub fn run() -> Result<i32> {
     let listener = match Listener::bind() {
         Ok(l) => l,
         Err(e) if e.is::<tablet_core::transport::AlreadyRunning>() => {
-            eprintln!("tablet: {e}");
+            log!("tablet: {e}");
             return Ok(tablet_core::transport::ALREADY_RUNNING);
         }
         Err(e) => return Err(e),
@@ -1625,7 +1625,7 @@ pub fn run() -> Result<i32> {
     let driver = driver::open()?;
     let (cfg, cfg_error) = Config::load();
     if let Some(e) = &cfg_error {
-        eprintln!("tablet: {e}");
+        log!("tablet: {e}");
     }
     let (keep, kept) = std::sync::mpsc::channel();
     std::thread::spawn(move || keeper(kept));
@@ -1668,10 +1668,10 @@ pub fn run() -> Result<i32> {
         let d = d.clone();
         std::thread::spawn(move || {
             crate::watch::watch_file(&paths::config_file(), || reload_config(&d));
-            eprintln!("tablet: cannot watch the config; restart to pick up changes");
+            log!("tablet: cannot watch the config; restart to pick up changes");
         });
     }
-    eprintln!(
+    log!(
         "tablet: listening on {}",
         tablet_core::transport::endpoint().display()
     );
@@ -1683,7 +1683,7 @@ pub fn run() -> Result<i32> {
                 std::thread::spawn(move || handle(d, stream, guard));
             }
             Err(e) => {
-                eprintln!("tablet: accept failed: {e}");
+                log!("tablet: accept failed: {e}");
                 std::thread::sleep(Duration::from_millis(200));
             }
         }

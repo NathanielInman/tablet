@@ -208,7 +208,7 @@ pub fn sessions(conn: &Connection) -> Result<Option<Scan>> {
             .filter_map(|(path, h)| match h.join() {
                 Ok(Ok(s)) => Some(s),
                 Ok(Err(e)) => {
-                    eprintln!("tablet: reading {path}: {e:#}");
+                    log!("tablet: reading {path}: {e:#}");
                     None
                 }
                 Err(_) => None,

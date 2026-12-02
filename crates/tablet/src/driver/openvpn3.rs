@@ -172,10 +172,10 @@ fn keep(conn: &Connection, owner: &Owner, sink: &Sink, name: &'static str, f: Wa
     std::thread::spawn(move || {
         loop {
             if let Err(e) = f(&conn, &owner, &sink) {
-                eprintln!("tablet: {name} watcher: {e:#}");
+                log!("tablet: {name} watcher: {e:#}");
             }
             if !dbus::bus_alive(&conn) {
-                eprintln!("tablet: the system bus is gone");
+                log!("tablet: the system bus is gone");
                 sink(Signal::Gone);
             }
             std::thread::sleep(Duration::from_secs(2));
