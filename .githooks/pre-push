@@ -7,6 +7,12 @@
 # for crates with C code, mingw-w64-gcc.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
+# CI checks formatting first; it is the cheapest thing to catch here.
+echo "pre-push: cargo fmt --check" >&2
+if ! cargo fmt --all -- --check >/dev/null; then
+  echo "error: the code is not formatted; run cargo fmt --all and commit" >&2
+  exit 1
+fi
 suite=docs/assets/suite.toml
 if [[ -f $suite ]]; then
   platforms="$(python3 -c 'import sys, tomllib; print(" ".join(tomllib.load(open(sys.argv[1], "rb")).get("platforms", [])))' "$suite")"
