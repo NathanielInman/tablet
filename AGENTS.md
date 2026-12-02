@@ -124,8 +124,11 @@ The suite targets Linux, Windows and macOS. `platforms` in
 `docs/assets/suite.toml` lists where this app builds today, and `planned`
 what a port still owes; CI and the pre-push hook hold it to `platforms`.
 
-- Turn the hook on once per clone: `git config core.hooksPath .githooks`.
-  Before a push it runs clippy for every platform listed (needs
+- Install the hook once per clone, and again when it changes: `install -m755
+  .githooks/pre-push "$(git rev-parse --git-common-dir)/hooks/pre-push"`. Never
+  point `core.hooksPath` into the work tree: a branch checked out to be
+  reviewed could then bring a hook of its own and run it. Before a push it
+  runs clippy for every platform listed (needs
   `rustup target add x86_64-pc-windows-gnu aarch64-apple-darwin` and, for
   crates with C code, `mingw-w64-gcc`). A failure there is a broken build on
   that platform: fix it, don't push past it with `--no-verify`.

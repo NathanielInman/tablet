@@ -2,7 +2,8 @@
 # Before a push: clippy for every platform this repo claims (`platforms` in
 # docs/assets/suite.toml; all three when there is none), so a Windows or
 # macOS break shows up here instead of in CI. Linux is built by the normal
-# checks. Turned on per clone with `git config core.hooksPath .githooks`.
+# checks. Installed per clone, outside the work tree (AGENTS.md, Platforms):
+# `install -m755 .githooks/pre-push "$(git rev-parse --git-common-dir)/hooks/pre-push"`.
 # Needs `rustup target add x86_64-pc-windows-gnu aarch64-apple-darwin` and,
 # for crates with C code, mingw-w64-gcc.
 set -euo pipefail
