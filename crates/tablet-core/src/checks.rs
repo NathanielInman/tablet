@@ -322,8 +322,9 @@ mod tests {
         let p = probe(&format!("127.0.0.1:{port}"), Duration::from_secs(2));
         assert!(p.ok, "{p:?}");
         drop(l);
-        // Refused: the host answered, so the path works.
-        let p = probe(&format!("127.0.0.1:{port}"), Duration::from_secs(2));
+        // Refused: the host answered, so the path works. Windows retries a
+        // refused connect for about two seconds before giving up.
+        let p = probe(&format!("127.0.0.1:{port}"), Duration::from_secs(5));
         assert!(p.ok, "{p:?}");
         let p = probe("name.invalid:443", Duration::from_secs(3));
         assert!(!p.ok);

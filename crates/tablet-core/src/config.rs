@@ -330,7 +330,8 @@ mod tests {
 
     #[test]
     fn the_readme_config_parses() {
-        let readme = include_str!("../../../README.md");
+        // A Windows checkout may have CRLF line ends.
+        let readme = include_str!("../../../README.md").replace("\r\n", "\n");
         let config = &readme[readme.find("## Config").unwrap()..];
         let start = config.find("```toml\n").unwrap() + "```toml\n".len();
         let block = &config[start..start + config[start..].find("```").unwrap()];
