@@ -15,9 +15,11 @@ for whatever you change.
   effects out), the bar line (`bar.rs`), config, the socket protocol and the
   waybar reader. No D-Bus, no UI. A new rule about a profile's phase belongs
   in `state.rs` with a test.
-- `tablet`: the daemon (`daemon.rs`: threads, sockets, `session-start`,
-  probes and D-Bus calls around `state::Model`), the zbus glue (`dbus.rs`),
-  the CLI and the waybar module (one binary, `tablet`).
+- `tablet`: the daemon (`daemon.rs`: threads, sockets, `session-start`
+  and probes around `state::Model`), the VPN client behind the `Driver`
+  trait (`driver/`: openvpn3 and the zbus glue in `driver/dbus.rs` on Linux,
+  `driver/unsupported.rs` elsewhere), the CLI and the waybar module (one
+  binary, `tablet`).
 - `tablet-board`: the Linux GTK4 layer-shell drawer. `anim.rs` and
   `stage.rs` came from Tannoy's board.
 

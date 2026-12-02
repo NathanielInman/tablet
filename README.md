@@ -251,6 +251,26 @@ tablet daemon | restart
 `man tablet` has the details; completions for bash, zsh and fish are in
 `packaging/completions`.
 
+## Platforms
+
+Tablet is a Linux tool first: openvpn3-linux, systemd-resolved, waybar and
+a layer-shell drawer are all Linux pieces. The `tablet` binary also builds
+and runs on Windows and macOS, honestly short of a VPN:
+
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| Daemon and CLI | yes | yes (localhost port and token instead of a Unix socket) | yes |
+| VPN driver | openvpn3 over D-Bus | not yet | not yet |
+| Probes | yes | yes | yes |
+| DNS check | systemd-resolved | not yet | not yet |
+| Doctor | openvpn3's libraries and services | says there is no driver yet | says there is no driver yet |
+| Waybar module, drawer | yes | no (Linux desktop pieces) | no (Linux desktop pieces) |
+
+On Windows and macOS `tablet status`, `history`, `why` and `doctor` work,
+and `connect` says there is no VPN driver on that platform yet. Which client
+Tablet drives there (OpenVPN Connect, the community openvpn client or
+Tunnelblick) is still being decided.
+
 ## How it works
 
 Tablet does not speak the VPN protocol. It starts sessions with

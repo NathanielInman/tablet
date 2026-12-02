@@ -49,7 +49,7 @@ flowchart LR
 |---|---|
 | [`bar-anchor`](https://github.com/NathanielInman/bar-anchor) | Anchoring and panel placement, shared by the waybar apps and pinned by tag in the root `Cargo.toml`. |
 | `tablet-core` | The model, openvpn3's statuses and sessions (`openvpn.rs`), the checks (`checks.rs`), the doctor (`doctor.rs`), routing names to profiles (`route.rs`), the daemon's state (`state.rs`: events in, effects out), the bar line, config, the socket protocol and the waybar reader. No D-Bus, no UI. |
-| `tablet` | The `tablet` binary: daemon, CLI and waybar module. Owns the zbus connection, the threads and the sockets, runs `session-start`, the probes and the doctor, and carries out the model's effects. |
+| `tablet` | The `tablet` binary: daemon, CLI and waybar module. Owns the threads and the sockets, runs the probes and the doctor, and carries out the model's effects. The VPN client sits behind a driver (`driver/`): openvpn3 over zbus on Linux, which also runs `session-start` and reads systemd-resolved; no driver yet on Windows and macOS. |
 | `tablet-board` | The Linux drawer: GTK4 on `gtk4-layer-shell`, overlay layer, namespace `tablet`, keyboard exclusive while open. |
 
 ## Paths
@@ -63,10 +63,41 @@ flowchart LR
 | Socket | `$XDG_RUNTIME_DIR/tablet/tablet.sock` | `TABLET_RUNTIME_DIR` |
 | Daemon lock | `$XDG_RUNTIME_DIR/tablet/daemon.lock` | `TABLET_RUNTIME_DIR` |
 
-The runtime directory is mode 0700 and the socket 0600. The daemon holds an
-`flock` on the lock file for its lifetime; a second `tablet daemon` exits
+On Windows the config lives in `%APPDATA%\tablet`, state in
+`%LOCALAPPDATA%\tablet\state`, and the runtime directory is
+`%LOCALAPPDATA%\tablet\run`. macOS keeps the XDG layout above, with the
+runtime directory under `$TMPDIR` when `XDG_RUNTIME_DIR` is unset.
+
+The runtime directory is mode 0700 and the socket 0600. Windows has no Unix
+socket in std: the daemon listens on a random localhost TCP port and writes
+`<port> <token>` to `tablet.port` in the runtime directory; a client's first
+line is `AUTH <token>`, and a connection without it is closed. The daemon
+holds an exclusive lock (`flock` on Unix) on the lock file for its lifetime; a second `tablet daemon` exits
 with status 75, which `packaging/systemd/tablet.service` treats as success
 and does not restart.
+
+## Drivers
+
+The daemon talks to the VPN client through a driver: it lists and reads
+sessions, signals when they change (sessions came or went, one changed, a
+new status, the client's channel is gone), starts a profile's session with
+a command whose output it scans, disconnects a session, reads and sets the
+tunnel's DNS, and examines the client's health for the doctor. Linux has one
+driver, openvpn3 (below). Windows and macOS have none yet: the daemon, bar
+line, CLI, probes and history run, `alive` is false, there are no sessions,
+connecting fails with "Tablet has no VPN driver on <platform> yet", and the
+doctor reports the same. Which client each platform drives is an open
+decision (OpenVPN Connect has no headless control; the community openvpn
+2.x management interface, directly or under Tunnelblick, is the likely
+choice).
+
+The config watcher uses the system's file watcher on every platform
+(inotify, FSEvents, ReadDirectoryChangesW). On Linux a write counts when
+the writer closes the file; elsewhere on any modification. A resume from
+suspend is noticed where a clock that runs during sleep pulls away from one
+that does not: `CLOCK_BOOTTIME` and `CLOCK_MONOTONIC` on Linux,
+`CLOCK_MONOTONIC` and `CLOCK_UPTIME_RAW` on macOS, `GetTickCount64` and
+`QueryUnbiasedInterruptTime` on Windows.
 
 ## openvpn3
 
