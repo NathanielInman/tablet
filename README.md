@@ -52,21 +52,24 @@ That script is what Tablet replaces.
 - **Stale is a state.** openvpn3 can report `CONN_CONNECTED` for a session
   the server stopped answering long ago. A profile names a few hosts that
   must answer through the tunnel (**probes**); when every probe fails twice
-  in a row, or the server sends nothing for 90 seconds while traffic keeps
-  going out, the tunnel is **stale**: orange lamp, the reason in the drawer,
-  Reconnect one click away. Checks run a few seconds after connecting, every
-  two minutes, right after a resume from suspend, and whenever you press the
-  middle button.
+  in a row while this machine has a network, or the server sends nothing for
+  90 seconds after something went out, the tunnel is **stale**: orange lamp,
+  the reason in the drawer, Reconnect one button away. Checks run a few
+  seconds after connecting, every two minutes, right after a resume from
+  suspend, and whenever you press the middle button.
 - **It knows openvpn3 is broken before you click.** Tablet reads the
-  `DT_NEEDED` libraries of every openvpn3 binary and looks for them where the
-  dynamic linker would. When a package update removes one, the lamp says
-  `rebuild` and the drawer names the library, the binary and the fix. It also
-  spots openvpn3 services still running a binary that was replaced.
+  libraries every openvpn3 binary asks for by name (`DT_NEEDED`) and looks
+  for them where the dynamic linker would. When a package update removes one,
+  the lamp says `rebuild` and the drawer names the library, the binary and
+  the fix; a tunnel that is up is left alone rather than ended for one that
+  could not start. It also spots openvpn3 services still running a binary
+  that was replaced.
 - **DNS is checked, and set when you want.** The tunnel's link in
   systemd-resolved must have the profile's resolvers and routing-only zones.
-  With `apply_dns` Tablet adds what is missing (through polkit) when openvpn3's
-  netcfg did not, leaving what it did set alone, on whatever interface the session reports, so a switch to
-  kernel DCO and a new interface name changes nothing.
+  With `apply_dns` Tablet adds what is missing (through polkit) when
+  openvpn3's netcfg did not, leaving what it did set alone, on whatever
+  interface the session reports, so a switch to kernel DCO and a new
+  interface name changes nothing.
 - **Agents ask instead of guessing.** `tablet why <host>` says which profile
   a name needs and whether it is up. `tablet need work -- ./gradlew build`
   runs the command once `work` is connected, and while it is not, the lamp
@@ -102,20 +105,30 @@ Tablet is at 0.1. It runs on Linux with Wayland and drives
 [openvpn3-linux](https://github.com/OpenVPN/openvpn3-linux) (the client for
 OpenVPN's Access Server and CloudConnexa; on Arch it is the `openvpn3` AUR
 package). Under Hyprland the drawer opens at the icon you clicked; under sway
-and niri it opens on the monitor you clicked. Packages come later; for now
-grab a tarball from the [releases](https://github.com/NathanielInman/tablet/releases)
-or build from source:
+and niri it opens on the monitor you clicked. There are no packages or
+releases yet; build it from source with Rust 1.92 or newer:
 
 ```sh
-# Arch: the drawer's libraries
-sudo pacman -S --needed gtk4 gtk4-layer-shell
+# Arch: Rust (or rustup) and the drawer's libraries
+sudo pacman -S --needed rust gtk4 gtk4-layer-shell
 
 git clone https://github.com/NathanielInman/tablet
 cd tablet
 cargo build --release
 install -Dm755 target/release/tablet target/release/tablet-board -t ~/.local/bin/
-tablet doctor
+# The man page and your shell's completions (bash, zsh or fish).
+install -Dm644 packaging/man/tablet.1 -t ~/.local/share/man/man1/
+install -Dm644 packaging/completions/tablet.bash ~/.local/share/bash-completion/completions/tablet
+install -Dm644 packaging/completions/_tablet -t ~/.local/share/zsh/site-functions/  # on your fpath
+install -Dm644 packaging/completions/tablet.fish -t ~/.config/fish/completions/
 ```
+
+Then, in this order:
+
+1. Write `~/.config/tablet/config.toml` ([Config](#config)); a `name` and the
+   path of your `.ovpn` file are enough to begin with.
+2. Run `tablet doctor`, which says what is missing.
+3. Add the module to waybar ([Waybar](#waybar)), and click it.
 
 To upgrade, install the new binaries the same way. The running daemon,
 drawer and bar module notice that their binary was replaced and switch to the
@@ -148,16 +161,17 @@ your session instead, copy
 }
 ```
 
-A click opens the drawer, which has the buttons that fit the state; the
-click itself never connects or disconnects anything. A right-click opens it
-on the Checks tab and a middle-click checks now. The module's classes are the
-lamp's state: `off`, `held` (a probe answered through it), `unchecked`
-(connected, with nothing to prove it works), `degraded` (connected, but some
-probes fail, or answer without going through the tunnel, or the DNS is
-missing something, or there is no network; or the config is broken),
-`connecting`, `signin`, `asking`, `stale`, `failed`, `dropped`,
-`broken` (openvpn3 cannot start) and `offline` (no daemon), plus `pulse`
-while it waits on something:
+Put `"custom/tablet"` in one of your `modules-left`, `-center` or `-right`
+lists and reload waybar (`pkill -SIGUSR2 waybar`). A click opens the drawer,
+which has the buttons that fit the state; the click itself never connects or
+disconnects anything. A right-click opens it on the Checks tab and a
+middle-click checks now. The module's classes are the lamp's state: `off`,
+`held` (a probe answered through it), `unchecked` (connected, with nothing to
+prove it works), `degraded` (connected, but some probes fail, or answer
+without going through the tunnel, or the DNS is missing something, or there
+is no network; or the config is broken), `connecting`, `signin`, `asking`,
+`stale`, `failed`, `dropped`, `broken` (openvpn3 cannot start) and `offline`
+(no daemon), plus `pulse` while it waits on something:
 
 ```css
 #custom-tablet.off, #custom-tablet.offline { color: #616e88; }
@@ -175,7 +189,15 @@ while it waits on something:
 
 `~/.config/tablet/config.toml`. One `[[profile]]` per VPN; everything else
 is optional ([`packaging/examples/config.toml`](packaging/examples/config.toml)
-has every key with its default).
+has every key with its default). Commands that name no profile mean the
+default one: the one with `default = true`, else the first.
+
+**Zones** are the domains whose names only the VPN's own resolvers know.
+Connect once and `resolvectl status` lists them with the resolvers under the
+tunnel's interface; a `~` in front marks a routing-only domain (looked up
+there, never added to a short name), and is not needed here. `tablet why`
+goes by them too. **Probes** are what makes the lamp frost: without one,
+connected is all that is known.
 
 ```toml
 [[profile]]
@@ -234,17 +256,24 @@ tablet check   # every probe, the DNS and the counters, right now
 tablet status --json
 ```
 
-`tablet need` never connects on its own: the request waits for you to click
-Connect, so an agent cannot sign you into the corporate network while you
-are away. The drawer shows which program asked, the command, its directory
-and the reason it gave.
+`tablet need` never connects on its own: the request waits for you to press
+Connect in the drawer, which shows which program asked, the command, its
+directory and the reason it gave. `tablet connect` is a command like any
+other, so tell your agents to use `need` (and leave `connect` out of what
+they may run): the web sign-in is still yours to finish.
+
+A username and password, a one-time code or a smart card is openvpn3's to
+ask for, in a terminal. The drawer says so, copies `openvpn3 session-auth`,
+and runs it in `doctor.terminal` when that is set; a profile that must be
+given a password as it starts is started by hand with `openvpn3
+session-start`, and Tablet follows it from there.
 
 ## Commands
 
 ```
-tablet connect [profile]          start a session (no profile: the default one)
+tablet connect [profile] [--wait] start a session (no profile: the default one)
 tablet disconnect [profile|--all] end a profile's session, or every session
-tablet reconnect [profile]        end the session and start a new one
+tablet reconnect [profile] [--wait]
 tablet ack [profile]              dismiss a dropped or failed profile
 tablet signin [profile]           open the waiting sign-in page again
 tablet check [profile]            check now
@@ -271,15 +300,16 @@ and runs on Windows and macOS, honestly short of a VPN:
 |---|---|---|---|
 | Daemon and CLI | yes | yes (localhost port and token instead of a Unix socket) | yes |
 | VPN driver | openvpn3 over D-Bus | not yet | not yet |
-| Probes | yes | yes | yes |
+| Probes | yes | nothing to probe yet | nothing to probe yet |
 | DNS check | systemd-resolved | not yet | not yet |
 | Doctor | openvpn3's libraries and services | says there is no driver yet | says there is no driver yet |
 | Waybar module, drawer | yes | no (Linux desktop pieces) | no (Linux desktop pieces) |
 
-On Windows and macOS `tablet status`, `history`, `why` and `doctor` work,
-and `connect` says there is no VPN driver on that platform yet. Which client
-Tablet drives there (OpenVPN Connect, the community openvpn client or
-Tunnelblick) is still being decided.
+On Windows and macOS `tablet status`, `history` and `doctor` work, `why`
+knows the zones and no tunnel, nothing is probed on its own, and `connect`
+says there is no VPN driver on that platform yet. Which client Tablet drives
+there (OpenVPN Connect, the community openvpn client or Tunnelblick) is still
+being decided.
 
 ## How it works
 

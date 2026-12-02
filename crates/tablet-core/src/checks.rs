@@ -251,6 +251,10 @@ fn short_io(e: &std::io::Error) -> String {
     }
 }
 
+/// What to set on a link: resolvers, and domains with whether each is
+/// routing-only.
+pub type LinkDns = (Vec<IpAddr>, Vec<(String, bool)>);
+
 /// What systemd-resolved has on the tunnel's link.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
@@ -340,7 +344,7 @@ impl Dns {
 
     /// What to set on the link for a profile: nothing unless it says
     /// `apply_dns` and something is missing.
-    pub fn plan(&self, p: &crate::config::Profile) -> Option<(Vec<IpAddr>, Vec<(String, bool)>)> {
+    pub fn plan(&self, p: &crate::config::Profile) -> Option<LinkDns> {
         (p.apply_dns && !self.missing(&p.dns, &p.zones).is_empty())
             .then(|| self.with(&p.dns, &p.zones))
     }
@@ -348,7 +352,7 @@ impl Dns {
     /// The link's DNS with what is missing added, as `(servers, domains)`,
     /// each domain with whether it is routing-only. What openvpn3 set stays:
     /// replacing it would take away names the profile does not list.
-    pub fn with(&self, servers: &[String], zones: &[String]) -> (Vec<IpAddr>, Vec<(String, bool)>) {
+    pub fn with(&self, servers: &[String], zones: &[String]) -> LinkDns {
         let mut ips: Vec<IpAddr> = self.servers.iter().filter_map(|s| s.parse().ok()).collect();
         for ip in servers.iter().filter_map(|s| s.trim().parse().ok()) {
             if !ips.contains(&ip) {

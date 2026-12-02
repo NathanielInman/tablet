@@ -247,15 +247,21 @@ pub fn hung_up(s: &Stream) -> bool {
     }
     #[cfg(windows)]
     {
+        // A read timeout, not a non-blocking socket: a clone of it may be
+        // writing, and shares that.
         let mut byte = [0u8];
-        if s.set_nonblocking(true).is_err() {
+        let before = s.read_timeout().unwrap_or_default();
+        if s.set_read_timeout(Some(Duration::from_millis(1))).is_err() {
             return true;
         }
         let n = s.peek(&mut byte);
-        let _ = s.set_nonblocking(false);
+        let _ = s.set_read_timeout(before);
         match n {
             Ok(n) => n == 0,
-            Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+            Err(e) => !matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
         }
     }
 }
