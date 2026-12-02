@@ -97,7 +97,7 @@ a waiting request, connect, reconnect what is in trouble, open a sign-in
 page) and never ends a tunnel that works, <kbd>r</kbd> reconnects (twice for
 a tunnel that works), <kbd>k</kbd> checks now,
 <kbd>1</kbd> to <kbd>4</kbd> switch tabs, and <kbd>Esc</kbd> or a click
-outside closes it.
+outside closes it (on Hyprland the click still lands where you aimed it).
 
 ## Install
 

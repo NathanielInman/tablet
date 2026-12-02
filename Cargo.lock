@@ -39,10 +39,13 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "bar-anchor"
-version = "0.2.0"
-source = "git+https://github.com/NathanielInman/bar-anchor?tag=v0.2.0#aeea1a33d9d45ec20753a07b56a3f97b425e74ae"
+version = "0.3.0"
+source = "git+https://github.com/NathanielInman/bar-anchor?tag=v0.3.0#a6f2617e94448bfa060c373576f7a7e9c347673a"
 dependencies = [
  "anyhow",
+ "async-channel",
+ "gtk4",
+ "gtk4-layer-shell",
  "serde",
  "serde_json",
 ]

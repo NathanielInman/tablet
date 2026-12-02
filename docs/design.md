@@ -53,7 +53,7 @@ flowchart LR
 | [`bar-anchor`](https://github.com/NathanielInman/bar-anchor) | Anchoring and panel placement, shared by the waybar apps and pinned by tag in the root `Cargo.toml`. |
 | `tablet-core` | The model, openvpn3's statuses and sessions (`openvpn.rs`), the checks (`checks.rs`), the doctor (`doctor.rs`), routing names to profiles (`route.rs`), the daemon's state (`state.rs`: events in, effects out), the bar line, config, the socket protocol and the waybar reader. No D-Bus, no UI. |
 | `tablet` | The `tablet` binary: daemon, CLI and waybar module. Owns the threads and the sockets, runs the probes and the doctor, and carries out the model's effects. The VPN client sits behind a driver (`driver/`): openvpn3 over zbus on Linux, which also runs `session-start` and reads systemd-resolved; no driver yet on Windows and macOS. |
-| `tablet-board` | The Linux drawer: GTK4 on `gtk4-layer-shell`, overlay layer, namespace `tablet`, keyboard exclusive while open. |
+| `tablet-board` | The Linux drawer: GTK4 on `gtk4-layer-shell`, overlay layer, namespace `tablet`, holds the keyboard while open (`bar_anchor::outside`). |
 
 ## Paths
 
@@ -405,6 +405,15 @@ focus survive. While open it reads `/sys/class/net/<device>/statistics`
 once a second for the traffic graph (the last 60 seconds, in filled and out
 as a line). It opens on the tab it was asked for, else on Doctor when the lamp is
 `broken`, else on Now.
+
+A click anywhere outside the panel, on any monitor, closes the drawer and
+still lands where it was aimed (`bar_anchor::outside`). The surface takes the
+pointer on the panel only; while the drawer is open Hyprland binds the mouse
+buttons to a non-consuming event, which reports presses elsewhere, and closing
+gives up the keyboard and the pointer before the close animation. A press on
+the bar icon closes the drawer, and the toggle the bar then sends for that
+press is dropped. Without Hyprland's Lua config (0.55) the surface takes the
+pointer everywhere: a click on its own monitor closes it and is spent.
 
 ## Theme
 

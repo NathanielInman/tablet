@@ -119,6 +119,11 @@ impl Stage {
         self.queue_resize();
     }
 
+    /// Where the panel is, in window coordinates.
+    pub fn rect(&self) -> Rect {
+        self.imp().rect.get()
+    }
+
     pub fn connect_outside(&self, f: impl Fn() + 'static) {
         *self.imp().on_outside.borrow_mut() = Some(Box::new(f));
     }
