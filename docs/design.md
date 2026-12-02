@@ -59,6 +59,7 @@ flowchart LR
 | Config | `~/.config/tablet/config.toml` | `TABLET_CONFIG_DIR` |
 | User stylesheet | `~/.config/tablet/style.css` | `TABLET_CONFIG_DIR` |
 | History | `$XDG_STATE_HOME/tablet/history.jsonl` (0600, trimmed to 500 lines at start) | `TABLET_STATE_DIR` |
+| Red profiles | `$XDG_STATE_HOME/tablet/red.json` | `TABLET_STATE_DIR` |
 | Logs | `$XDG_STATE_HOME/tablet/daemon.log`, `board.log` (over 1 MB, moved to `.1` when next opened) | `TABLET_STATE_DIR` |
 | Socket | `$XDG_RUNTIME_DIR/tablet/tablet.sock` | `TABLET_RUNTIME_DIR` |
 | Daemon lock | `$XDG_RUNTIME_DIR/tablet/daemon.lock` | `TABLET_RUNTIME_DIR` |
@@ -172,14 +173,16 @@ Status codes are openvpn3's `StatusMinor`:
 | anything else (`UNSET`, `CONN_INIT`, `CONN_CONNECTING`, `SESS_NEW`, ...) | starting |
 
 A session that is not connected and whose `AUTH_FAILED` counter is above
-zero is failed whatever its status says: a refused sign-in can leave a
+what it was when it last connected (zero, if never) is failed whatever its status says: a refused sign-in can leave a
 session at `CONN_CONNECTING` indefinitely.
 
 ## Profiles and phases
 
 A profile owns a session when the session's `config_name` is the profile's
 `ovpn` (as written, with `~` expanded, or the same file through another
-path) or the profile's name. A connected owned session counts, else the
+path) or the profile's name, and the session's owner is this user. That is
+worked out where the session is read, never under the lock: it may ask a
+file system that hangs. A connected owned session counts, else the
 newest. Sessions no
 profile owns are listed apart and count only toward a frost lamp.
 
@@ -194,13 +197,23 @@ daemon's memory, in this order:
 | `held` | Connected, and not stale |
 | `stale` | Connected, but every probe failed in the last two checks in a row, or the server has sent nothing for `checks.silence` seconds while `BYTES_OUT` grew |
 | `reconnecting` | Was connected and is reconnecting, or paused |
-| `failed` | The session failed, starting or reconnecting took longer than `checks.grace`, or `session-start` failed before a session appeared. Stays until you act |
-| `dropped` | A session that was up (or on its way) ended or vanished without being asked to. Stays until you reconnect or dismiss it |
+| `failed` | The session failed or ended before it ever connected, starting and reconnecting together took longer than `checks.grace`, or the connect failed before it had a session. Stays until you act or it connects |
+| `dropped` | A session that had been up ended or vanished without being asked to. Stays until you act or it is up again |
 
 **Silence** compares openvpn3's `BYTES_IN` and `BYTES_OUT` across reads:
 the time since `BYTES_IN` last grew counts only while `BYTES_OUT` grew in
 the meantime (an idle tunnel to a server without keepalives is not dead).
 Counters that go backwards start over.
+
+**Red stays red** until you reconnect or dismiss it, or the tunnel is up
+again by itself. A session that fails and is then removed keeps its first
+reason. The red profiles are kept in `red.json`, so a restart or an upgrade
+of the daemon does not forget them.
+
+The model runs on a clock that stands still while the machine sleeps, so a
+suspend in the middle of a reconnect is not hours of reconnecting. Times it
+reports are Unix seconds. An `AUTH_FAILED` counter from before the session
+last connected does not count.
 
 What was found at start (a session already up when the daemon started)
 goes in without a history entry; its connected time is the session's
@@ -434,10 +447,14 @@ running) and `config_error`. Times are Unix seconds.
 | `theme.font` | none | Overrides the font family |
 
 Unknown keys, duplicate or empty profile names, more than one default,
-probes that are not `host:port` and resolvers that are not IP addresses
-are errors: the defaults are used and the drawer and `tablet doctor` say
-what is wrong. The daemon rereads the config when it changes (inotify on
-its directory).
+probes that are not `host:port`, resolvers that are not IP addresses,
+numbers out of range, a file that is not UTF-8 and one that cannot be read
+are errors: the last config that worked stays (the defaults, when the daemon
+starts with a broken one), and the bar's tooltip, the drawer and `tablet
+doctor` say what is wrong. The daemon rereads the config when it changes
+(the file watcher on its directory, and on its target's when it is a link).
+A file that disappears is given 0.4 seconds to come back, as an editor that
+renames on save does.
 
 ## Keyboard
 

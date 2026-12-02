@@ -370,7 +370,12 @@ pub struct Session {
     /// `KEEPALIVE_TIMEOUT`, `N_RECONNECT`, `AUTH_FAILED`, ...
     pub stats: BTreeMap<String, i64>,
     pub backend_pid: u32,
-    pub owner: u32,
+    /// The user who started it.
+    pub owner: Option<u32>,
+    /// The profile that claims it. Filled in where it is read, because
+    /// telling two paths to one file apart asks the file system.
+    #[serde(skip)]
+    pub profile: Option<String>,
 }
 
 impl Session {
@@ -421,7 +426,8 @@ impl Session {
                 .get("backend_pid")
                 .and_then(Value::as_u64)
                 .unwrap_or_default() as u32,
-            owner: p.get("owner").and_then(Value::as_u64).unwrap_or_default() as u32,
+            owner: p.get("owner").and_then(Value::as_u64).map(|o| o as u32),
+            profile: None,
         }
     }
 
@@ -432,11 +438,13 @@ impl Session {
     /// Why a session that is not connected failed, in words: the status,
     /// or the counters when the status is vague (a session whose sign-in
     /// was refused can sit at `CONN_CONNECTING` with `AUTH_FAILED` = 1).
-    pub fn failure(&self) -> Option<String> {
+    /// `accepted` is what that counter said when it was last connected: a
+    /// refusal before a sign-in that worked is over.
+    pub fn failure(&self, accepted: i64) -> Option<String> {
         if self.status.kind() == Kind::Failed {
             return Some(self.status.describe());
         }
-        if self.status.kind() != Kind::Connected && self.stat("AUTH_FAILED") > 0 {
+        if self.status.kind() != Kind::Connected && self.stat("AUTH_FAILED") > accepted {
             return Some("the server refused the sign-in (AUTH_FAILED)".into());
         }
         None
@@ -503,8 +511,8 @@ mod tests {
         );
         assert_eq!(s.stat("BYTES_IN"), 1_522_947);
         assert_eq!(s.stat("N_RECONNECT"), 1);
-        assert_eq!(s.owner, 1000);
-        assert_eq!(s.failure(), None);
+        assert_eq!(s.owner, Some(1000));
+        assert_eq!(s.failure(0), None);
     }
 
     #[test]
@@ -512,10 +520,12 @@ mod tests {
         let s = Session::from_props("/x", &fixture("auth-failed"));
         assert_eq!(s.status.kind(), Kind::Starting);
         assert_eq!(
-            s.failure().as_deref(),
+            s.failure(0).as_deref(),
             Some("the server refused the sign-in (AUTH_FAILED)")
         );
         assert!(s.transport.is_none());
+        // One refusal before a sign-in that worked is history.
+        assert_eq!(s.failure(1), None);
     }
 
     #[test]

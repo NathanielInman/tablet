@@ -45,7 +45,8 @@ That script is what Tablet replaces.
   seconds while one exists, since openvpn3 does not promise to signal every
   change). Frost means connected and checked. Amber means it is connecting,
   waiting on a sign-in, or an agent is asking. Red means failed or dropped,
-  and stays red until you act.
+  and stays red (through restarts and upgrades too) until you act or the
+  tunnel is back.
 - **Stale is a state.** openvpn3 can report `CONN_CONNECTED` for a session
   the server stopped answering long ago. A profile names a few hosts that
   must answer through the tunnel (**probes**); when every probe fails twice
@@ -202,7 +203,8 @@ up as `work` too. Sessions no profile claims are listed apart.
 
 The config is reread within a moment of saving it. A mistake (an unknown
 key, a probe that is not `host:port`, a resolver that is not an IP address)
-keeps the defaults, and the drawer and `tablet doctor` say what is wrong.
+changes nothing: the last config that worked stays in place, and the drawer
+and `tablet doctor` say what is wrong.
 
 ## For agents
 

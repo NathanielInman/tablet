@@ -450,10 +450,16 @@ impl Drawer {
             Msg::Event(Event::Quit) => std::process::exit(0),
             Msg::Restyle => {
                 crate::linux::apply_styles();
-                let (cfg, _) = Config::load();
-                self.stage
-                    .set_geometry(cfg.drawer.width, cfg.drawer.max_height, cfg.drawer.gap);
-                *self.cfg.borrow_mut() = cfg;
+                // A broken config leaves the last one that worked.
+                if let Ok(cfg) = Config::read() {
+                    let cfg = cfg.unwrap_or_default();
+                    self.stage.set_geometry(
+                        cfg.drawer.width,
+                        cfg.drawer.max_height,
+                        cfg.drawer.gap,
+                    );
+                    *self.cfg.borrow_mut() = cfg;
+                }
                 self.built.borrow_mut().clear();
                 if self.visible.get() {
                     self.render();
@@ -550,8 +556,9 @@ impl Drawer {
             }
             (None, Some(e)) => {
                 self.notice.add_css_class("error");
-                self.notice
-                    .set_label(&format!("Config problem, using defaults: {e}"));
+                self.notice.set_label(&format!(
+                    "Config problem, using the last one that worked: {e}"
+                ));
             }
             (None, None) => {}
         }

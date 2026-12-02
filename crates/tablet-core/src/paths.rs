@@ -109,6 +109,11 @@ pub fn history_file() -> PathBuf {
     state_dir().join("history.jsonl")
 }
 
+/// The profiles that are red, for the next daemon.
+pub fn red_file() -> PathBuf {
+    state_dir().join("red.json")
+}
+
 pub fn board_log() -> PathBuf {
     state_dir().join("board.log")
 }

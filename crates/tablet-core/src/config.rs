@@ -250,22 +250,63 @@ impl Config {
                     .map_err(|_| format!("profile `{name}`: `{s}` is not an IP address"))?;
             }
         }
+        let range = |key: &str, v: f64, lo: f64, hi: f64| {
+            if (lo..=hi).contains(&v) {
+                Ok(())
+            } else {
+                Err(format!("{key} must be between {lo} and {hi}"))
+            }
+        };
+        let day = 86_400.0;
+        range("checks.every", self.checks.every as f64, 0.0, day)?;
+        range("checks.timeout", self.checks.timeout as f64, 1.0, 60.0)?;
+        range("checks.silence", self.checks.silence as f64, 0.0, day)?;
+        range("checks.grace", self.checks.grace as f64, 0.0, day)?;
+        range(
+            "openvpn3.start_timeout",
+            self.openvpn3.start_timeout as f64,
+            10.0,
+            3600.0,
+        )?;
+        range("drawer.width", self.drawer.width, 240.0, 2000.0)?;
+        range("drawer.max_height", self.drawer.max_height, 0.1, 1.0)?;
+        range("drawer.gap", self.drawer.gap, 0.0, 500.0)?;
         if self.profiles.iter().filter(|p| p.default).count() > 1 {
             return Err("more than one profile has default = true".into());
         }
         Ok(())
     }
 
+    /// The config as it is on disk: `None` when there is no file, an error
+    /// when there is one that cannot be used.
+    pub fn read() -> Result<Option<Config>, String> {
+        let path = crate::paths::config_file();
+        let broken = |e: String| format!("{}: {e}", crate::paths::tilde(&path));
+        match std::fs::read(&path) {
+            Ok(bytes) => String::from_utf8(bytes)
+                .map_err(|_| broken("it is not UTF-8 text".into()))
+                .and_then(|t| Config::parse(&t).map_err(broken))
+                .map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(broken(e.to_string())),
+        }
+    }
+
     /// The config and, when the file is broken, why (the defaults are used).
     pub fn load() -> (Config, Option<String>) {
-        let path = crate::paths::config_file();
-        match std::fs::read_to_string(&path) {
-            Ok(text) => match Config::parse(&text) {
-                Ok(c) => (c, None),
-                Err(e) => (Config::default(), Some(format!("{}: {e}", path.display()))),
-            },
-            Err(_) => (Config::default(), None),
+        match Config::read() {
+            Ok(c) => (c.unwrap_or_default(), None),
+            Err(e) => (Config::default(), Some(e)),
         }
+    }
+
+    /// The profile an openvpn3 session belongs to, by the config it was
+    /// started from. Asks the file system when the names differ.
+    pub fn claim(&self, config_name: &str) -> Option<String> {
+        self.profiles
+            .iter()
+            .find(|p| p.owns(config_name))
+            .map(|p| p.name.clone())
     }
 
     pub fn profile(&self, name: &str) -> Option<&Profile> {
@@ -369,6 +410,26 @@ default = true
         assert!(work.owns(&crate::paths::home().join("work.ovpn").display().to_string()));
         assert!(!work.owns("/home/someone/other.ovpn"));
         assert!(!work.owns(""));
+    }
+
+    #[test]
+    fn numbers_out_of_range_are_errors() {
+        for bad in [
+            "[checks]\nevery = 9223372036854775807\n",
+            "[checks]\ntimeout = 0\n",
+            "[openvpn3]\nstart_timeout = 1\n",
+            "[drawer]\nwidth = inf\n",
+            "[drawer]\nwidth = nan\n",
+            "[drawer]\nwidth = 1e300\n",
+            "[drawer]\nmax_height = 0.0\n",
+        ] {
+            let e = Config::parse(bad).unwrap_err();
+            assert!(e.contains("must be between"), "{bad}: {e}");
+        }
+        assert!(
+            Config::parse("[[profile]]\nname = \"a\"\novpn = \"x\"\ndefault = true\n[[profile]]\nname = \"b\"\novpn = \"y\"\ndefault = true\n")
+                .is_err()
+        );
     }
 
     #[test]

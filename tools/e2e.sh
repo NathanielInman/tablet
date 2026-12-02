@@ -168,6 +168,23 @@ $fake ctl remove "$p"
 expect "a session that vanishes is dropped" '[[ $(phase) == dropped && $(lamp) == dropped ]]'
 sleep 1
 expect "and stays dropped" '[[ $(phase) == dropped ]]'
+"$tablet" restart > /dev/null
+expect "a new daemon still knows" '[[ $(phase) == dropped && $(lamp) == dropped ]]'
+cp "$TABLET_CONFIG_DIR/config.toml" "$root/good.toml"
+echo 'zone = "typo"' >> "$TABLET_CONFIG_DIR/config.toml"
+expect "a config typo is reported" '[[ $("$tablet" status --json | jq -r .config_error) == *zone* ]]'
+expect "and changes nothing else" '[[ $(phase) == dropped ]]'
+mv "$TABLET_CONFIG_DIR/config.toml" "$TABLET_CONFIG_DIR/config.toml~"
+cp "$root/good.toml" "$TABLET_CONFIG_DIR/config.toml"
+expect "nor does fixing it" '[[ $("$tablet" status --json | jq -r .config_error) == null && $(phase) == dropped ]]'
+# As stow leaves it: a link, edited at its target.
+mkdir "$root/dots"; mv "$TABLET_CONFIG_DIR/config.toml" "$root/dots/config.toml"
+ln -s "$root/dots/config.toml" "$TABLET_CONFIG_DIR/config.toml"
+sleep 1
+echo 'zone = "typo"' >> "$root/dots/config.toml"
+expect "an edit through a link is noticed" '[[ $("$tablet" status --json | jq -r .config_error) == *zone* ]]'
+cp "$root/good.toml" "$root/dots/config.toml"
+expect "and its fix" '[[ $("$tablet" status --json | jq -r .config_error) == null ]]'
 run ack
 expect "ack puts the lamp out" '[[ $(phase) == off && $(lamp) == off ]]'
 

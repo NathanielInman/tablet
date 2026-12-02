@@ -13,10 +13,12 @@ use std::sync::mpsc;
 
 /// An event that means the file has new contents or is gone. On Linux a
 /// write counts once the writer closes the file, so a half-written config
-/// is never read; other systems only say that it was modified.
-fn finished(kind: &EventKind) -> bool {
+/// is never read (a new file is created before it has anything in it; a new
+/// link is whole at once); other systems only say that it was modified.
+fn finished(kind: &EventKind, link: bool) -> bool {
     match kind {
-        EventKind::Create(_) | EventKind::Remove(_) => true,
+        EventKind::Create(_) => link || !cfg!(target_os = "linux"),
+        EventKind::Remove(_) => true,
         EventKind::Modify(ModifyKind::Name(_)) => true,
         EventKind::Access(AccessKind::Close(AccessMode::Write)) => true,
         EventKind::Modify(_) => !cfg!(target_os = "linux"),
@@ -26,8 +28,10 @@ fn finished(kind: &EventKind) -> bool {
 
 /// Calls `changed` whenever `file` is written, created, replaced or removed,
 /// and once each time the watch on its directory starts (the file may have
-/// changed while nothing watched it). Waits for the directory to appear
-/// when it does not exist yet. Blocks for good; run it on its own thread.
+/// changed while nothing watched it). A link's target is watched as well:
+/// dot-files are often linked into place and edited where they are. Waits
+/// for the directory to appear when it does not exist yet. Blocks for good;
+/// run it on its own thread.
 /// Returns only when the system's watcher cannot be used.
 pub fn watch_file(file: &Path, changed: impl Fn()) {
     let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
@@ -42,11 +46,27 @@ pub fn watch_file(file: &Path, changed: impl Fn()) {
             if w.watch(dir, RecursiveMode::NonRecursive).is_err() {
                 return;
             }
+            let target = || std::fs::canonicalize(file).ok();
+            let seen = target();
+            let real = seen.clone().filter(|t| t.parent() != Some(dir));
+            if let Some(d) = real.as_deref().and_then(Path::parent) {
+                // Not being able to only means a restart picks it up.
+                let _ = w.watch(d, RecursiveMode::NonRecursive);
+            }
             changed();
             for ev in &rx {
                 let Ok(ev) = ev else { continue };
-                if finished(&ev.kind) && ev.paths.iter().any(|p| p.file_name() == Some(name)) {
+                let ours = ev
+                    .paths
+                    .iter()
+                    .any(|p| p.file_name() == Some(name) || real.as_deref() == Some(p.as_path()));
+                let link = ev.paths.iter().any(|p| p.is_symlink());
+                if ours && finished(&ev.kind, link) {
                     changed();
+                    // It may link somewhere else now: watch that instead.
+                    if target().is_some() && target() != seen {
+                        break;
+                    }
                 }
                 // The watched directory itself went away.
                 if !dir.is_dir() {
@@ -109,18 +129,29 @@ mod tests {
     #[test]
     fn only_finished_writes_count() {
         use notify::event::{CreateKind, DataChange, RenameMode};
-        assert!(finished(&EventKind::Create(CreateKind::File)));
-        assert!(finished(&EventKind::Modify(ModifyKind::Name(
-            RenameMode::To
-        ))));
-        assert!(finished(&EventKind::Access(AccessKind::Close(
-            AccessMode::Write
-        ))));
-        assert!(!finished(&EventKind::Access(AccessKind::Open(
-            AccessMode::Any
-        ))));
+        assert!(finished(&EventKind::Create(CreateKind::File), true));
         assert_eq!(
-            finished(&EventKind::Modify(ModifyKind::Data(DataChange::Content))),
+            finished(&EventKind::Create(CreateKind::File), false),
+            !cfg!(target_os = "linux"),
+            "nothing is in it yet"
+        );
+        assert!(finished(
+            &EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            false
+        ));
+        assert!(finished(
+            &EventKind::Access(AccessKind::Close(AccessMode::Write)),
+            false
+        ));
+        assert!(!finished(
+            &EventKind::Access(AccessKind::Open(AccessMode::Any)),
+            false
+        ));
+        assert_eq!(
+            finished(
+                &EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+                false
+            ),
             !cfg!(target_os = "linux")
         );
     }

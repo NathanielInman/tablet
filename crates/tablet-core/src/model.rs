@@ -27,10 +27,11 @@ pub enum Phase {
     /// twice in a row, or the server has gone silent.
     Stale,
     /// The session gave up (a refused sign-in, a failed connection, a bad
-    /// config) or never started. It stays red until you act.
+    /// config) or never got as far as connecting. It stays red until you act
+    /// or it connects after all.
     Failed,
-    /// A held session went away without being asked to. It stays red until
-    /// you reconnect or dismiss it.
+    /// A session that had been up went away without being asked to. It
+    /// stays red until you act or it is back.
     Dropped,
 }
 
@@ -120,6 +121,18 @@ pub struct Ask {
     pub at: f64,
     /// You said Connect.
     pub accepted: bool,
+}
+
+/// A profile that went red, remembered across a daemon's restart: red
+/// stays until you act or the tunnel is back.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Red {
+    pub profile: String,
+    pub phase: Phase,
+    /// Unix seconds.
+    pub since: f64,
+    pub reason: String,
 }
 
 /// One line of history.

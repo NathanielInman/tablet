@@ -20,7 +20,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tablet_core::checks::{self, Report};
 use tablet_core::config::Config;
-use tablet_core::model::{Ask, Entry, Phase};
+use tablet_core::model::{Ask, Entry, Phase, Red};
 use tablet_core::protocol::{Event, Reply, Request, SubKind};
 use tablet_core::state::{Effect, Model};
 use tablet_core::transport::{Guard, Listener, Stream};
@@ -178,6 +178,25 @@ fn append_history(e: &Entry) {
     );
 }
 
+fn load_red() -> Vec<Red> {
+    std::fs::read_to_string(paths::red_file())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn keep_red(red: &[Red]) {
+    let tmp = paths::red_file().with_extension("tmp");
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(paths::state_dir())?;
+        std::fs::write(&tmp, serde_json::to_string(red)?)?;
+        std::fs::rename(&tmp, paths::red_file())
+    };
+    if let Err(e) = write() {
+        eprintln!("tablet: remembering what is red: {e}");
+    }
+}
+
 /// Tells the drawer to exit and exits: a restart, or an upgrade replaced
 /// this binary. Bars see their stream end and start the new daemon.
 fn retire(st: &mut State) -> ! {
@@ -203,12 +222,14 @@ fn refresh(d: &Shared, st: &mut State) {
     if st.children.is_empty() && paths::exe_replaced() {
         retire(st);
     }
-    for e in st.m.refresh(now()) {
+    st.m.set_clock(now() - mono());
+    for e in st.m.refresh(mono()) {
         match e {
             Effect::Bar(line) => {
                 broadcast(&mut st.bars, &line);
             }
             Effect::History(h) => append_history(&h),
+            Effect::Red(red) => keep_red(&red),
             Effect::Check(p) => {
                 st.due.insert(p, Instant::now() + FIRST_CHECK);
                 d.cv.notify_all();
@@ -234,14 +255,40 @@ fn refresh(d: &Shared, st: &mut State) {
     broadcast(&mut st.boards, &ev);
 }
 
+/// The session with the profile that claims it. Asks the file system, so
+/// never under the lock.
+fn claimed(d: &Shared, mut s: tablet_core::openvpn::Session) -> tablet_core::openvpn::Session {
+    let cfg = d.lock().m.cfg.clone();
+    s.profile = cfg
+        .claim(&s.config_name)
+        // Another user's session is not one of these, whatever it is called.
+        .filter(|_| s.owner.is_none_or(|o| Some(o) == uid()));
+    s
+}
+
+#[cfg(unix)]
+fn uid() -> Option<u32> {
+    // SAFETY: no arguments and no failure.
+    Some(unsafe { libc::getuid() })
+}
+
+#[cfg(not(unix))]
+fn uid() -> Option<u32> {
+    None
+}
+
 /// Reads every session again. Never starts openvpn3: with nobody owning its
 /// name there is nothing to read.
 fn rescan(d: &Shared) {
     let read = d.lock().m.begin_read();
     match d.driver.sessions() {
         Ok(scan) => {
+            let scan = scan.map(|mut x| {
+                x.sessions = x.sessions.into_iter().map(|s| claimed(d, s)).collect();
+                x
+            });
             let mut st = d.lock();
-            st.m.scan(read, scan, now());
+            st.m.scan(read, scan, mono());
             refresh(d, &mut st);
         }
         // Says nothing about which sessions exist: keep what is known.
@@ -254,8 +301,9 @@ fn reread(d: &Shared, path: &str) {
     let read = d.lock().m.begin_read();
     match d.driver.session(path) {
         Ok(s) => {
+            let s = claimed(d, s);
             let mut st = d.lock();
-            st.m.session(read, s, now());
+            st.m.session(read, s, mono());
             refresh(d, &mut st);
         }
         // Gone between the signal and the read, or slow to answer.
@@ -334,6 +382,11 @@ fn clock_secs(clock: libc::clockid_t) -> f64 {
         libc::clock_gettime(clock, &mut ts);
     }
     ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
+}
+
+/// The model's clock: seconds that stand still while the machine sleeps.
+fn mono() -> f64 {
+    clocks().1
 }
 
 /// Two clocks in seconds: one that runs while the machine sleeps and one
@@ -618,7 +671,7 @@ fn stop_child(r: &Running) {
 /// Looks for what a cancelled start may still leave behind, until nothing
 /// can turn up any more.
 fn sweep(d: &Shared, profile: &str) {
-    while !d.lock().m.settled(profile, now()) {
+    while !d.lock().m.settled(profile, mono()) {
         rescan(d);
         std::thread::sleep(Duration::from_millis(400));
     }
@@ -641,7 +694,7 @@ fn launch(d: &Shared, profile: &str, only_if_off: bool) -> Result<()> {
     let (id, old, paths) = {
         let mut st = d.lock();
         let paths = st.m.paths_of(profile);
-        let id = match st.m.begin_start(profile, only_if_off, now()) {
+        let id = match st.m.begin_start(profile, only_if_off, mono()) {
             Ok(id) => id,
             Err(Phase::Held) => return Err(anyhow!("{profile} is already connected")),
             Err(_) => return Err(anyhow!("{profile} is already connecting")),
@@ -790,7 +843,7 @@ fn spawn_start(d: &Shared, profile: &str, id: u64, launch: Launch) -> Result<()>
         // A session that exists (the sign-in still waiting, say) speaks for
         // itself; only a start with nothing to show for it fails here.
         match status {
-            Some(s) if s.success() => st.m.start_exited(&profile, id, now()),
+            Some(s) if s.success() => st.m.start_exited(&profile, id, mono()),
             Some(s) => {
                 let why = if said.is_empty() {
                     format!("openvpn3 session-start exited with {s}")
@@ -903,7 +956,7 @@ fn disconnect(d: &Shared, what: Ending) -> Result<String> {
         }
         for n in names {
             let paths = st.m.paths_of(&n);
-            let was_starting = st.m.stopping(&n, now());
+            let was_starting = st.m.stopping(&n, mono());
             children.extend(st.children.remove(&n));
             if was_starting {
                 cancelled.push(n.clone());
@@ -995,7 +1048,7 @@ fn ack(d: &Shared, profile: Option<String>) -> Result<String> {
     for n in &names {
         let dead = {
             let mut st = d.lock();
-            let Some(dead) = st.m.ack(n, now()) else {
+            let Some(dead) = st.m.ack(n, mono()) else {
                 if named {
                     return Err(anyhow!(
                         "{n} is {}; there is nothing to dismiss",
@@ -1381,16 +1434,41 @@ fn handle(d: Shared, stream: Stream, guard: Guard) {
     }
 }
 
+/// Takes in a config that changed. One that cannot be used leaves the last
+/// one that could in place.
 fn reload_config(d: &Shared) {
-    let (cfg, err) = Config::load();
+    let mut read = Config::read();
+    if matches!(read, Ok(None)) {
+        // An editor that saves by moving the old file away puts the new one
+        // there in a moment.
+        std::thread::sleep(Duration::from_millis(400));
+        read = Config::read();
+    }
+    let cfg = match read {
+        Ok(c) => c.unwrap_or_default(),
+        Err(e) => {
+            eprintln!("tablet: {e}");
+            let mut st = d.lock();
+            st.m.config_broken(e);
+            refresh(d, &mut st);
+            return;
+        }
+    };
+    let names = d.lock().m.config_names();
+    let claims = names
+        .into_iter()
+        .map(|n| {
+            let claim = cfg.claim(&n);
+            (n, claim)
+        })
+        .collect();
     let mut st = d.lock();
-    if !st.m.reload(cfg, err) {
+    if !st.m.reload(cfg, &claims) {
         return;
     }
     refresh(d, &mut st);
     drop(st);
-    let d = d.clone();
-    std::thread::spawn(move || rescan(&d));
+    d.mark(|q| q.all = true);
 }
 
 pub fn run() -> Result<i32> {
@@ -1409,7 +1487,7 @@ pub fn run() -> Result<i32> {
     }
     let d: Shared = Arc::new(Daemon {
         state: Mutex::new(State {
-            m: Model::new(cfg, cfg_error, load_history()),
+            m: Model::new(cfg, cfg_error, load_history(), load_red()),
             boards: vec![],
             bars: vec![],
             pending: None,
