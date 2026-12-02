@@ -1,8 +1,15 @@
 # cargo deny check: advisories, licenses, bans and sources for the crates
-# Tablet actually builds (the two Linux targets it releases for).
+# Tablet actually builds (Linux, Windows and macOS).
 
 [graph]
-targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-pc-windows-msvc",
+  "x86_64-pc-windows-gnu",
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+]
 
 [advisories]
 # RustSec advisories are errors; a yanked crate in the lockfile too.
@@ -19,6 +26,8 @@ allow = [
   "ISC",
   "Unicode-3.0",
   "CDLA-Permissive-2.0",
+  # notify, the config watcher.
+  "CC0-1.0",
 ]
 confidence-threshold = 0.9
 
