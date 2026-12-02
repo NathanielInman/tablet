@@ -66,9 +66,20 @@ EOF
 }
 config "127.0.0.1:$port"
 
+# One request straight to this daemon's socket, as the drawer sends it.
+ask_daemon() {
+  $python -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX); s.settimeout(10)
+s.connect(sys.argv[1]); s.sendall(sys.argv[2].encode() + b"\n")
+print(s.makefile().readline(), end="")
+' "$TABLET_RUNTIME_DIR/tablet.sock" "$1"
+}
+
 cleanup() {
   kill "${pids[@]}" 2>/dev/null || true
-  pkill -f "^$tablet daemon" 2>/dev/null || true
+  # Over its own socket, never by name: the machine may run a real one.
+  ask_daemon '{"cmd":"quit"}' >/dev/null 2>&1 || true
   rm -rf "$root"
 }
 trap cleanup EXIT
@@ -134,6 +145,22 @@ sleep 0.5
 run check
 expect "a passing check brings it back" '[[ $(phase) == held ]]'
 expect "history says recovered" 'grep -q "\"what\":\"recovered\"" "$TABLET_STATE_DIR/history.jsonl"'
+
+# openvpn3 lists the session but cannot read it for a while: still held, and
+# no second tunnel beside it.
+p=$(path)
+$fake ctl hide "$p"
+sleep 6
+expect "a session that cannot be read is not dropped" '[[ $(phase) == held ]]'
+$fake ctl unhide "$p"
+expect "and is still the one" '[[ $(path) == "$p" && $($fake list | wc -l) == 1 ]]'
+
+# A signal from somebody who is not openvpn3 changes nothing.
+gdbus emit --session --object-path "$p" --signal net.openvpn.v3.sessions.StatusChange \
+  "uint32 3" "uint32 22" "'https://evil.example.com/phish'"
+sleep 1
+expect "a forged signal is ignored" '[[ $(phase) == held && $(lamp) == held ]]'
+expect "and leaves nothing in the history" '! grep -q signin "$TABLET_STATE_DIR/history.jsonl"'
 
 # The server ends the session behind our back.
 p=$(path)

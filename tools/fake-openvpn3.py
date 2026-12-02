@@ -19,10 +19,17 @@
           auth-failed  stays connecting with AUTH_FAILED = 1
           broken       makes no session and fails, as an openvpn3 whose
                        backend cannot load its libraries does
+          slow         takes 2 seconds to make a session, then connects
+          noisy        prints sign-in URLs and bytes that are not UTF-8
+          userpass     waits on a username and password
 
-    fake-openvpn3.py ctl <status|stats|remove> <path> [args]
+    fake-openvpn3.py ctl <status|stats|remove|hide|unhide> <path> [args]
         Moves a session along by hand (status <major> <minor> [message],
-        stats <bytes_in> <bytes_out>, remove).
+        stats <bytes_in> <bytes_out>, remove). A hidden session is still
+        listed, but reading it fails, as with a backend that hangs.
+
+    fake-openvpn3.py list
+        The session manager's sessions, one path a line.
 """
 
 import os
@@ -61,6 +68,7 @@ XML = f"""
     <method name="Status"><arg type="o" direction="in"/><arg type="u" direction="in"/><arg type="u" direction="in"/><arg type="s" direction="in"/></method>
     <method name="Stats"><arg type="o" direction="in"/><arg type="x" direction="in"/><arg type="x" direction="in"/></method>
     <method name="Remove"><arg type="o" direction="in"/></method>
+    <method name="Hide"><arg type="o" direction="in"/><arg type="b" direction="in"/></method>
   </interface>
 </node>
 """
@@ -116,7 +124,7 @@ class Manager:
             if path not in self.sessions:
                 return False
             s = self.sessions[path]
-            if mode == "connect":
+            if mode in ("connect", "slow", "noisy"):
                 s["device_name"] = "tun9"
                 self.emit_status(path, 2, CONNECTED)
             elif mode == "quiet":
@@ -124,6 +132,8 @@ class Manager:
                 s["status"] = (2, CONNECTED, "")
             elif mode == "auth-url":
                 self.emit_status(path, 3, AUTH_URL, "https://login.example.com/auth?state=x")
+            elif mode == "userpass":
+                self.emit_status(path, 3, 20)
             elif mode == "auth-failed":
                 s["statistics"]["AUTH_FAILED"] = 1
             return False
@@ -135,7 +145,8 @@ class Manager:
         if path not in self.sessions:
             return
         del self.sessions[path]
-        self.conn.unregister_object(self.regs.pop(path))
+        if path in self.regs:
+            self.conn.unregister_object(self.regs.pop(path))
         if signal:
             self.conn.emit_signal(None, MANAGER, IFACE, "SessionManagerEvent", GLib.Variant("(oqu)", (path, 2, os.getuid())))
 
@@ -155,6 +166,12 @@ class Manager:
                 self.sessions[target]["statistics"].update({"BYTES_IN": args[1], "BYTES_OUT": args[2]})
             elif method == "Remove":
                 self.remove(target)
+            elif method == "Hide":
+                if args[1] and target in self.regs:
+                    self.conn.unregister_object(self.regs.pop(target))
+                elif not args[1] and target not in self.regs:
+                    self.regs[target] = self.conn.register_object(
+                        target, self.node.interfaces[0], self.call, self.get, None)
             inv.return_value(None)
             return
         if path == MANAGER and method == "FetchAvailableSessions":
@@ -221,7 +238,14 @@ def session_start(argv):
     if mode == "broken":
         print("** ERROR ** New tunnel did not respond", file=sys.stderr)
         sys.exit(1)
-    print(f"Using configuration profile from file: {config}")
+    print(f"Using configuration profile from file: {config}", flush=True)
+    if mode == "slow":
+        time.sleep(2)
+    if mode == "noisy":
+        print("Open https://login.example.com/a?code=SECRET1 or HTTPS://login.example.com/b?code=SECRET2", flush=True)
+        print("or 'https://login.example.com/c?x=\"1\"&code=SECRET3'", flush=True)
+        sys.stdout.buffer.write(b"not utf-8: \xff\xfe\n")
+        sys.stdout.flush()
     (path,) = test_call("New", "(ss)", (config, mode), "(o)")
     print(f"Session path: {path}")
     if mode == "auth-url":
@@ -243,6 +267,13 @@ def main():
             test_call("Stats", "(oxx)", (path, int(rest[0]), int(rest[1])))
         elif what == "remove":
             test_call("Remove", "(o)", (path,))
+        elif what in ("hide", "unhide"):
+            test_call("Hide", "(ob)", (path, what == "hide"))
+    elif cmd == "list":
+        reply = bus().call_sync(BUS_NAME, MANAGER, IFACE, "FetchAvailableSessions", None,
+                                GLib.VariantType("(ao)"), Gio.DBusCallFlags.NONE, 5000, None)
+        for p in reply.unpack()[0]:
+            print(p)
     else:
         print(__doc__, file=sys.stderr)
         sys.exit(2)
