@@ -12,8 +12,9 @@ targets = [
 ]
 
 [advisories]
-# RustSec advisories are errors; a yanked crate in the lockfile too.
-yanked = "deny"
+# RustSec advisories are errors. A yanked crate is only a warning: a yank
+# upstream must not turn a push red that did not touch the lockfile.
+yanked = "warn"
 ignore = []
 
 [licenses]
