@@ -7,7 +7,7 @@ use std::path::Path;
 use tablet_core::checks::Dns;
 use tablet_core::config::{Config, DoctorConfig};
 use tablet_core::doctor::Doctor;
-use tablet_core::openvpn::Session;
+use tablet_core::openvpn::{Scan, Session};
 
 pub struct Unsupported;
 
@@ -26,12 +26,8 @@ fn not_yet() -> anyhow::Error {
 }
 
 impl Driver for Unsupported {
-    fn alive(&self) -> bool {
-        false
-    }
-
-    fn sessions(&self) -> Result<Vec<Session>> {
-        Ok(vec![])
+    fn sessions(&self) -> Result<Option<Scan>> {
+        Ok(None)
     }
 
     fn session(&self, path: &str) -> Result<Session> {

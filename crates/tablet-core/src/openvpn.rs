@@ -443,6 +443,24 @@ impl Session {
     }
 }
 
+/// Every session at one moment: what the session manager listed, and those
+/// that could be read.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Scan {
+    pub listed: Vec<String>,
+    pub sessions: Vec<Session>,
+}
+
+impl Scan {
+    /// A scan that read everything it listed.
+    pub fn of(sessions: Vec<Session>) -> Scan {
+        Scan {
+            listed: sessions.iter().map(|s| s.path.clone()).collect(),
+            sessions,
+        }
+    }
+}
+
 /// `statistics`, `a{sx}`.
 pub fn stats(v: Option<&Value>) -> BTreeMap<String, i64> {
     match v {

@@ -57,6 +57,8 @@ pub struct Daemon {
     state: Mutex<State>,
     cv: Condvar,
     driver: Box<dyn Driver>,
+    dirty: Mutex<Dirty>,
+    dirty_cv: Condvar,
 }
 
 type Shared = Arc<Daemon>;
@@ -208,51 +210,76 @@ fn refresh(d: &Shared, st: &mut State) {
 /// Reads every session again. Never starts openvpn3: with nobody owning its
 /// name there is nothing to read.
 fn rescan(d: &Shared) {
-    let alive = d.driver.alive();
-    let list = if alive {
-        match d.driver.sessions() {
-            Ok(l) => Some(l),
-            Err(e) => {
-                eprintln!("tablet: reading openvpn3's sessions: {e:#}");
-                None
-            }
+    let read = d.lock().m.begin_read();
+    match d.driver.sessions() {
+        Ok(scan) => {
+            let mut st = d.lock();
+            st.m.scan(read, scan, now());
+            refresh(d, &mut st);
         }
-    } else {
-        Some(vec![])
-    };
-    let mut st = d.lock();
-    st.m.set_openvpn3(alive);
-    if let Some(l) = list {
-        st.m.sessions(l, now());
+        // Says nothing about which sessions exist: keep what is known.
+        Err(e) => eprintln!("tablet: reading openvpn3's sessions: {e:#}"),
     }
-    refresh(d, &mut st);
 }
 
 /// Reads one session again (after a signal about it).
 fn reread(d: &Shared, path: &str) {
+    let read = d.lock().m.begin_read();
     match d.driver.session(path) {
         Ok(s) => {
             let mut st = d.lock();
-            st.m.session(s, now());
+            st.m.session(read, s, now());
             refresh(d, &mut st);
         }
-        // Gone between the signal and the read.
+        // Gone between the signal and the read, or slow to answer.
         Err(_) => rescan(d),
     }
 }
 
+/// What has to be read again, for [`reader`].
+#[derive(Default)]
+struct Dirty {
+    all: bool,
+    paths: std::collections::BTreeSet<String>,
+}
+
+impl Daemon {
+    fn mark(&self, f: impl FnOnce(&mut Dirty)) {
+        f(&mut self.dirty.lock().unwrap_or_else(|e| e.into_inner()));
+        self.dirty_cv.notify_one();
+    }
+}
+
+/// Reads what the signals said has changed. One thread, so a burst of
+/// signals becomes a few reads instead of a thread each.
+fn reader(d: Shared) {
+    loop {
+        let todo = {
+            let mut dirty = d.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            while !dirty.all && dirty.paths.is_empty() {
+                dirty = d.dirty_cv.wait(dirty).unwrap_or_else(|e| e.into_inner());
+            }
+            std::mem::take(&mut *dirty)
+        };
+        if todo.all {
+            rescan(&d);
+        } else {
+            for p in &todo.paths {
+                reread(&d, p);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// What the daemon does with each of the driver's signals. Reads run on
-/// threads of their own, so a slow client never holds up the next signal.
+/// [`reader`], so a slow client never holds up the next signal.
 fn on_signal(d: &Shared, sig: Signal) {
     match sig {
-        Signal::Rescan => {
-            let d = d.clone();
-            std::thread::spawn(move || rescan(&d));
-        }
-        Signal::Reread(path) => {
-            let d = d.clone();
-            std::thread::spawn(move || reread(&d, &path));
-        }
+        Signal::Rescan => d.mark(|q| q.all = true),
+        Signal::Reread(path) => d.mark(|q| {
+            q.paths.insert(path);
+        }),
         Signal::Status(path, status) => {
             let mut st = d.lock();
             if st.m.status(&path, status) {
@@ -260,8 +287,9 @@ fn on_signal(d: &Shared, sig: Signal) {
             }
             drop(st);
             // The counters and device may have changed too; read it whole.
-            let d = d.clone();
-            std::thread::spawn(move || reread(&d, &path));
+            d.mark(|q| {
+                q.paths.insert(path);
+            });
         }
         Signal::Gone => retire(&mut d.lock()),
     }
@@ -341,12 +369,8 @@ fn watcher(d: Shared) {
         }
         let busy = {
             let st = d.lock();
-            !st.m
-                .snap
-                .profiles
-                .iter()
-                .all(|p| p.session.is_none() && p.busy.is_none())
-                || !st.m.snap.others.is_empty()
+            st.m.watching()
+                || st.m.snap.profiles.iter().any(|p| p.busy.is_some())
                 || !st.starting.is_empty()
         };
         if busy {
@@ -1216,6 +1240,8 @@ pub fn run() -> Result<i32> {
         }),
         cv: Condvar::new(),
         driver,
+        dirty: Mutex::default(),
+        dirty_cv: Condvar::new(),
     });
     // Watch first, then scan, so nothing that changes in between is lost.
     {
@@ -1225,6 +1251,7 @@ pub fn run() -> Result<i32> {
     rescan(&d);
     for (name, f) in [
         ("watcher", watcher as fn(Shared)),
+        ("reader", reader),
         ("checker", checker),
         ("doctor", doctor_watch),
     ] {

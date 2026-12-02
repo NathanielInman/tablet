@@ -8,7 +8,7 @@ use crate::checks::{Report, Silence};
 use crate::config::{Config, Profile};
 use crate::doctor::Doctor;
 use crate::model::{Ask, Entry, Phase, ProfileView, Snapshot};
-use crate::openvpn::{Kind, Session, Status};
+use crate::openvpn::{Kind, Scan, Session, Status};
 use std::collections::BTreeMap;
 
 /// How many history entries the snapshot carries.
@@ -67,9 +67,16 @@ pub struct Model {
     pub cfg_error: Option<String>,
     /// Every openvpn3 session, by path.
     sessions: BTreeMap<String, Session>,
-    /// Sessions known to be gone. openvpn3 never reuses a path, so a late
-    /// read of one of these (started before it went) is ignored.
-    tombs: std::collections::VecDeque<String>,
+    /// The read that last told of each session, in the order reads began.
+    read_at: BTreeMap<String, u64>,
+    /// Sessions known to be gone, and the read that said so. A read that
+    /// began before that one and comes back late is ignored.
+    tombs: std::collections::VecDeque<(String, u64)>,
+    /// The last read that began, and the newest whole scan taken in.
+    reads: u64,
+    scanned: u64,
+    /// Sessions openvpn3 lists that nobody could read yet.
+    unread: bool,
     tracks: BTreeMap<String, Track>,
     asks: Vec<Ask>,
     next_ask: u64,
@@ -116,42 +123,62 @@ impl Model {
         true
     }
 
-    /// Whether openvpn3's session manager is on the bus.
-    pub fn set_openvpn3(&mut self, on: bool) {
-        self.openvpn3 = on;
-        if !on {
-            self.sessions.clear();
-        }
+    /// Call it before reading anything from openvpn3, and hand the number
+    /// in with what was read: reads run on threads of their own and come
+    /// back in any order.
+    pub fn begin_read(&mut self) -> u64 {
+        self.reads += 1;
+        self.reads
     }
 
-    /// Every session, from a full scan.
-    pub fn sessions(&mut self, list: Vec<Session>, now: f64) {
-        let old: Vec<String> = self.sessions.keys().cloned().collect();
-        self.sessions.clear();
-        for p in old {
-            if !list.iter().any(|s| s.path == p) {
-                self.bury(p);
-            }
-        }
-        for s in list {
-            self.session(s, now);
-        }
-    }
-
-    fn bury(&mut self, path: String) {
-        if !self.tombs.contains(&path) {
-            self.tombs.push_back(path);
-            if self.tombs.len() > 64 {
-                self.tombs.pop_front();
-            }
-        }
-    }
-
-    /// One session's properties, read fresh.
-    pub fn session(&mut self, s: Session, now: f64) {
-        if self.tombs.contains(&s.path) {
+    /// A whole scan, or `None` when the session manager is not running. A
+    /// session that is listed but could not be read keeps what was last
+    /// known of it; only one that is no longer listed is gone.
+    pub fn scan(&mut self, read: u64, scan: Option<Scan>, now: f64) {
+        if read <= self.scanned {
             return;
         }
+        self.scanned = read;
+        self.openvpn3 = scan.is_some();
+        let scan = scan.unwrap_or_default();
+        let gone: Vec<String> = self
+            .sessions
+            .keys()
+            // One that a newer read told of may have come after this scan.
+            .filter(|p| !scan.listed.contains(p) && self.read_at.get(*p) < Some(&read))
+            .cloned()
+            .collect();
+        for p in gone {
+            self.bury(p, read);
+        }
+        for s in scan.sessions {
+            self.session(read, s, now);
+        }
+        self.unread = scan.listed.iter().any(|p| !self.sessions.contains_key(p));
+    }
+
+    fn bury(&mut self, path: String, read: u64) {
+        self.sessions.remove(&path);
+        self.read_at.remove(&path);
+        self.tombs.retain(|(p, _)| p != &path);
+        self.tombs.push_back((path, read));
+        if self.tombs.len() > 64 {
+            self.tombs.pop_front();
+        }
+    }
+
+    /// One session's properties, as of `read`.
+    pub fn session(&mut self, read: u64, s: Session, now: f64) {
+        if self
+            .tombs
+            .iter()
+            .any(|(p, buried)| p == &s.path && read <= *buried)
+            || self.read_at.get(&s.path) > Some(&read)
+        {
+            return;
+        }
+        self.tombs.retain(|(p, _)| p != &s.path);
+        self.read_at.insert(s.path.clone(), read);
         if let Some(name) = self.owner_of(&s.config_name) {
             let t = self.tracks.entry(name).or_default();
             t.silence
@@ -163,23 +190,20 @@ impl Model {
     /// A `StatusChange` signal. False for a session not seen yet (the
     /// daemon then reads it whole).
     pub fn status(&mut self, path: &str, status: Status) -> bool {
+        let read = self.begin_read();
         match self.sessions.get_mut(path) {
             Some(s) => {
                 s.status = status;
+                self.read_at.insert(path.to_string(), read);
                 true
             }
             None => false,
         }
     }
 
-    /// The session manager says a session is gone.
-    pub fn gone(&mut self, path: &str) {
-        self.sessions.remove(path);
-        self.bury(path.to_string());
-    }
-
-    pub fn known(&self, path: &str) -> bool {
-        self.sessions.contains_key(path)
+    /// openvpn3 has sessions, known or not, so it is worth reading.
+    pub fn watching(&self) -> bool {
+        self.unread || !self.sessions.is_empty()
     }
 
     fn owner_of(&self, config_name: &str) -> Option<String> {
@@ -718,6 +742,18 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         }
     }
 
+    /// A whole scan that found these.
+    fn sessions(m: &mut Model, list: Vec<Session>, now: f64) {
+        let r = m.begin_read();
+        m.scan(r, Some(Scan::of(list)), now);
+    }
+
+    /// One session read on its own.
+    fn read(m: &mut Model, s: Session, now: f64) {
+        let r = m.begin_read();
+        m.session(r, s, now);
+    }
+
     fn phase(m: &Model) -> Phase {
         m.snap.profile("work").unwrap().phase
     }
@@ -748,7 +784,11 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     #[test]
     fn what_was_there_at_start_is_not_news() {
         let mut m = Model::new(cfg(), None, vec![]);
-        m.sessions(vec![session("/s/1", minor::CONN_CONNECTED, 10.0)], 50.0);
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_CONNECTED, 10.0)],
+            50.0,
+        );
         let e = m.refresh(50.0);
         assert_eq!(phase(&m), Phase::Held);
         assert!(whats(&e).is_empty());
@@ -764,12 +804,16 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         m.refresh(1.0);
         assert_eq!(phase(&m), Phase::Starting);
         assert_eq!(m.snap.lamp, "connecting");
-        m.sessions(vec![session("/s/1", minor::CONN_CONNECTING, 2.0)], 2.0);
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_CONNECTING, 2.0)],
+            2.0,
+        );
         m.refresh(2.0);
         assert_eq!(phase(&m), Phase::Starting);
         let mut s = session("/s/1", minor::SESS_AUTH_URL, 2.0);
         s.status.message = "https://login.example.com/x".into();
-        m.session(s, 3.0);
+        read(&mut m, s, 3.0);
         let e = m.refresh(3.0);
         assert_eq!(phase(&m), Phase::SignIn);
         assert_eq!(whats(&e), vec!["signin"]);
@@ -797,7 +841,11 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     #[test]
     fn a_session_found_at_start_counts_from_its_creation() {
         let mut m = Model::new(cfg(), None, vec![]);
-        m.sessions(vec![session("/s/1", minor::CONN_CONNECTED, 1000.0)], 5000.0);
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_CONNECTED, 1000.0)],
+            5000.0,
+        );
         m.refresh(5000.0);
         assert_eq!(phase(&m), Phase::Held);
         assert_eq!(m.snap.profile("work").unwrap().connected_at, Some(1000.0));
@@ -806,9 +854,13 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     #[test]
     fn a_session_that_vanishes_is_dropped_until_acknowledged() {
         let mut m = Model::new(cfg(), None, vec![]);
-        m.sessions(vec![session("/s/1", minor::CONN_CONNECTED, 0.0)], 0.0);
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_CONNECTED, 0.0)],
+            0.0,
+        );
         m.refresh(0.0);
-        m.gone("/s/1");
+        sessions(&mut m, vec![], 0.0);
         let e = m.refresh(10.0);
         assert_eq!(phase(&m), Phase::Dropped);
         assert_eq!(whats(&e), vec!["dropped"]);
@@ -823,9 +875,108 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     }
 
     #[test]
+    fn a_session_that_cannot_be_read_is_not_gone() {
+        let mut m = Model::new(cfg(), None, vec![]);
+        let one = session("/s/1", minor::CONN_CONNECTED, 0.0);
+        sessions(&mut m, vec![one.clone()], 0.0);
+        m.refresh(0.0);
+        // Listed, but its backend did not answer.
+        let r = m.begin_read();
+        m.scan(
+            r,
+            Some(Scan {
+                listed: vec!["/s/1".into()],
+                sessions: vec![],
+            }),
+            5.0,
+        );
+        m.refresh(5.0);
+        assert_eq!(phase(&m), Phase::Held);
+        // One nobody has read yet is worth another look.
+        let mut m = Model::new(cfg(), None, vec![]);
+        let r = m.begin_read();
+        m.scan(
+            r,
+            Some(Scan {
+                listed: vec!["/s/1".into()],
+                sessions: vec![],
+            }),
+            5.0,
+        );
+        assert!(m.watching());
+        sessions(&mut m, vec![one], 6.0);
+        m.refresh(6.0);
+        assert_eq!(phase(&m), Phase::Held);
+    }
+
+    #[test]
+    fn reads_apply_in_the_order_they_began() {
+        let mut m = Model::new(cfg(), None, vec![]);
+        m.refresh(0.0);
+        // A slow scan that began before the session existed.
+        let slow = m.begin_read();
+        read(&mut m, session("/s/1", minor::CONN_CONNECTED, 1.0), 1.0);
+        m.scan(slow, Some(Scan::default()), 2.0);
+        m.refresh(2.0);
+        assert_eq!(phase(&m), Phase::Held, "the slow scan predates it");
+        // An older scan that still lists it, after a newer one that does not.
+        let old = m.begin_read();
+        sessions(&mut m, vec![], 3.0);
+        m.scan(
+            old,
+            Some(Scan::of(vec![session("/s/1", minor::CONN_CONNECTED, 1.0)])),
+            3.1,
+        );
+        m.refresh(3.1);
+        assert_eq!(phase(&m), Phase::Dropped);
+        // Listed again by a newer scan: it is alive after all.
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_CONNECTED, 1.0)],
+            4.0,
+        );
+        m.refresh(4.0);
+        assert_eq!(phase(&m), Phase::Held);
+        // A read from before a status change does not undo it.
+        let old = m.begin_read();
+        m.status(
+            "/s/1",
+            Status {
+                major: 2,
+                minor: minor::CONN_RECONNECTING,
+                message: String::new(),
+            },
+        );
+        m.session(old, session("/s/1", minor::CONN_CONNECTED, 1.0), 5.0);
+        m.refresh(5.0);
+        assert_eq!(phase(&m), Phase::Reconnecting);
+    }
+
+    #[test]
+    fn a_session_manager_that_goes_away_takes_its_sessions() {
+        let mut m = Model::new(cfg(), None, vec![]);
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_CONNECTED, 0.0)],
+            0.0,
+        );
+        m.refresh(0.0);
+        assert!(m.snap.openvpn3);
+        let r = m.begin_read();
+        m.scan(r, None, 1.0);
+        m.refresh(1.0);
+        assert_eq!(phase(&m), Phase::Dropped);
+        assert!(!m.snap.openvpn3 && !m.watching());
+    }
+
+    #[test]
     fn a_disconnect_you_asked_for_is_not_a_drop() {
         let mut m = Model::new(cfg(), None, vec![]);
-        m.sessions(vec![session("/s/1", minor::CONN_CONNECTED, 0.0)], 0.0);
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_CONNECTED, 0.0)],
+            0.0,
+        );
         m.refresh(0.0);
         m.stopping("work");
         m.status(
@@ -841,12 +992,11 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         // Still listed a moment later, still not a drop.
         m.refresh(1.5);
         assert_eq!(phase(&m), Phase::Off);
-        m.gone("/s/1");
-        m.refresh(1.8);
         // A read that started before it went comes back late: ignored.
-        let mut late = session("/s/1", minor::CONN_DISCONNECTED, 0.0);
-        late.status.minor = minor::CONN_DISCONNECTED;
-        m.session(late, 1.9);
+        let early = m.begin_read();
+        sessions(&mut m, vec![], 1.8);
+        m.refresh(1.8);
+        m.session(early, session("/s/1", minor::CONN_DISCONNECTED, 0.0), 1.9);
         let e = m.refresh(2.0);
         assert_eq!(phase(&m), Phase::Off);
         assert!(whats(&e).is_empty());
@@ -860,7 +1010,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         m.refresh(0.0);
         let mut s = session("/s/1", minor::CONN_CONNECTING, 0.0);
         s.stats.insert("AUTH_FAILED".into(), 1);
-        m.sessions(vec![s], 0.0);
+        sessions(&mut m, vec![s], 0.0);
         let e = m.refresh(0.0);
         assert_eq!(phase(&m), Phase::Failed);
         assert_eq!(whats(&e), vec!["failed"]);
@@ -894,7 +1044,11 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     #[test]
     fn connecting_too_long_fails() {
         let mut m = Model::new(cfg(), None, vec![]);
-        m.sessions(vec![session("/s/1", minor::CONN_CONNECTING, 0.0)], 0.0);
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_CONNECTING, 0.0)],
+            0.0,
+        );
         m.refresh(0.0);
         assert_eq!(phase(&m), Phase::Starting);
         m.refresh(61.0);
@@ -913,7 +1067,11 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     #[test]
     fn a_quick_connect_after_a_disconnect_ignores_the_old_session() {
         let mut m = Model::new(cfg(), None, vec![]);
-        m.sessions(vec![session("/s/1", minor::CONN_CONNECTED, 100.0)], 100.0);
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_CONNECTED, 100.0)],
+            100.0,
+        );
         m.refresh(100.0);
         m.stopping("work");
         m.status(
@@ -931,7 +1089,8 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         let e = m.refresh(100.8);
         assert_eq!(phase(&m), Phase::Starting);
         assert!(whats(&e).is_empty());
-        m.sessions(
+        sessions(
+            &mut m,
             vec![
                 session("/s/1", minor::CONN_DISCONNECTED, 100.0),
                 session("/s/2", minor::CONN_CONNECTING, 101.0),
@@ -940,7 +1099,11 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         );
         m.refresh(101.0);
         assert_eq!(phase(&m), Phase::Starting);
-        m.sessions(vec![session("/s/2", minor::CONN_CONNECTED, 101.0)], 102.0);
+        sessions(
+            &mut m,
+            vec![session("/s/2", minor::CONN_CONNECTED, 101.0)],
+            102.0,
+        );
         m.refresh(102.0);
         assert_eq!(phase(&m), Phase::Held);
     }
@@ -950,7 +1113,11 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         let mut m = Model::new(cfg(), None, vec![]);
         m.refresh(0.0);
         m.connecting("work", 1.0);
-        m.sessions(vec![session("/s/1", minor::CONN_AUTH_FAILED, 1.5)], 2.0);
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_AUTH_FAILED, 1.5)],
+            2.0,
+        );
         m.refresh(2.0);
         assert_eq!(phase(&m), Phase::Failed);
     }
@@ -958,7 +1125,11 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     #[test]
     fn reconnects_by_itself() {
         let mut m = Model::new(cfg(), None, vec![]);
-        m.sessions(vec![session("/s/1", minor::CONN_CONNECTED, 0.0)], 0.0);
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_CONNECTED, 0.0)],
+            0.0,
+        );
         m.refresh(0.0);
         m.status(
             "/s/1",
@@ -999,7 +1170,11 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     #[test]
     fn probes_failing_twice_make_it_stale() {
         let mut m = Model::new(cfg(), None, vec![]);
-        m.sessions(vec![session("/s/1", minor::CONN_CONNECTED, 0.0)], 0.0);
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_CONNECTED, 0.0)],
+            0.0,
+        );
         m.refresh(0.0);
         m.checked("work", report(false));
         m.refresh(10.0);
@@ -1024,14 +1199,14 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         let mut s = session("/s/1", minor::CONN_CONNECTED, 0.0);
         s.stats.insert("BYTES_IN".into(), 1000);
         s.stats.insert("BYTES_OUT".into(), 1000);
-        m.sessions(vec![s.clone()], 0.0);
+        sessions(&mut m, vec![s.clone()], 0.0);
         m.refresh(0.0);
         s.stats.insert("BYTES_OUT".into(), 4000);
-        m.session(s.clone(), 60.0);
+        read(&mut m, s.clone(), 60.0);
         m.refresh(60.0);
         assert_eq!(phase(&m), Phase::Held);
         s.stats.insert("BYTES_OUT".into(), 9000);
-        m.session(s.clone(), 100.0);
+        read(&mut m, s.clone(), 100.0);
         m.refresh(100.0);
         assert_eq!(phase(&m), Phase::Stale);
         assert!(
@@ -1044,7 +1219,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
                 .contains("sent nothing for 1m")
         );
         s.stats.insert("BYTES_IN".into(), 1200);
-        m.session(s, 110.0);
+        read(&mut m, s, 110.0);
         m.refresh(110.0);
         assert_eq!(phase(&m), Phase::Held);
     }
@@ -1076,7 +1251,11 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         assert_eq!(m.snap.lamp, "asking");
         assert_eq!(m.answer(id, true).as_deref(), Some("work"));
         m.connecting("work", 2.0);
-        m.sessions(vec![session("/s/1", minor::CONN_CONNECTED, 3.0)], 3.0);
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_CONNECTED, 3.0)],
+            3.0,
+        );
         let e = m.refresh(3.0);
         assert!(e.contains(&Effect::Resolve(id, Ok(()))));
         assert!(m.snap.asks.is_empty());
@@ -1119,7 +1298,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         let mut m = Model::new(cfg(), None, vec![]);
         let mut s = session("/s/9", minor::CONN_CONNECTED, 0.0);
         s.config_name = "/home/user/other.ovpn".into();
-        m.sessions(vec![s], 0.0);
+        sessions(&mut m, vec![s], 0.0);
         m.refresh(0.0);
         assert_eq!(phase(&m), Phase::Off);
         assert_eq!(m.snap.others.len(), 1);

@@ -11,16 +11,39 @@ use super::dbus;
 use super::{Driver, Signal, Sink};
 use anyhow::{Result, anyhow};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tablet_core::checks::Dns;
 use tablet_core::config::{Config, DoctorConfig};
 use tablet_core::doctor::{self, Doctor};
-use tablet_core::openvpn::{BUS, IFACE, MANAGER_PATH, Session, Status};
+use tablet_core::openvpn::{BUS, IFACE, MANAGER_PATH, Scan, Session, Status};
 use zbus::message::Type as MsgType;
 use zbus::{Connection, MatchRule};
 
 pub struct Openvpn3 {
     conn: Connection,
+}
+
+/// Who may speak for openvpn3: the connection that owns its name. The
+/// system bus lets any local user send any signal, to everyone or straight
+/// to this connection, so a match rule alone proves nothing.
+#[derive(Clone, Default)]
+struct Owner(Arc<Mutex<Option<String>>>);
+
+impl Owner {
+    /// The message came from openvpn3's session manager.
+    fn sent(&self, conn: &Connection, msg: &zbus::Message) -> bool {
+        let header = msg.header();
+        let Some(sender) = header.sender().map(|s| s.as_str()) else {
+            return false;
+        };
+        let mut known = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if known.as_deref() != Some(sender) {
+            // A new session manager, or somebody else.
+            *known = dbus::owner(conn, BUS).ok().flatten();
+        }
+        known.as_deref() == Some(sender)
+    }
 }
 
 impl Openvpn3 {
@@ -39,26 +62,30 @@ fn rule(iface: &str, member: &str) -> zbus::match_rule::Builder<'static> {
 }
 
 /// Sessions created and destroyed.
-fn watch_manager(conn: &Connection, sink: &Sink) -> Result<()> {
+fn watch_manager(conn: &Connection, owner: &Owner, sink: &Sink) -> Result<()> {
     let r = rule(IFACE, "SessionManagerEvent")
+        .sender(BUS)
         .path(MANAGER_PATH.to_string())
         .build()?;
     for msg in dbus::signals(conn, r, 64)? {
-        if msg.is_err() {
-            continue;
+        if msg.is_ok_and(|m| owner.sent(conn, &m)) {
+            sink(Signal::Rescan);
         }
-        sink(Signal::Rescan);
     }
     Err(anyhow!("the system bus closed"))
 }
 
 /// A session's status moved on.
-fn watch_status(conn: &Connection, sink: &Sink) -> Result<()> {
+fn watch_status(conn: &Connection, owner: &Owner, sink: &Sink) -> Result<()> {
     let r = rule(IFACE, "StatusChange")
+        .sender(BUS)
         .path_namespace(MANAGER_PATH.to_string())
         .build()?;
     for msg in dbus::signals(conn, r, 256)? {
         let Ok(msg) = msg else { continue };
+        if !owner.sent(conn, &msg) {
+            continue;
+        }
         let header = msg.header();
         let Some(path) = header.path().map(|p| p.to_string()) else {
             continue;
@@ -82,16 +109,19 @@ fn watch_status(conn: &Connection, sink: &Sink) -> Result<()> {
 }
 
 /// Property changes and sign-in prompts on a session.
-fn watch_props(conn: &Connection, sink: &Sink) -> Result<()> {
+fn watch_props(conn: &Connection, owner: &Owner, sink: &Sink) -> Result<()> {
     let r = MatchRule::builder()
         .msg_type(MsgType::Signal)
+        .sender(BUS)
         .path_namespace(MANAGER_PATH.to_string())
         .build()?;
     for msg in dbus::signals(conn, r, 256)? {
         let Ok(msg) = msg else { continue };
         let header = msg.header();
         let member = header.member().map(|m| m.to_string()).unwrap_or_default();
-        if !matches!(member.as_str(), "PropertiesChanged" | "AttentionRequired") {
+        if !matches!(member.as_str(), "PropertiesChanged" | "AttentionRequired")
+            || !owner.sent(conn, &msg)
+        {
             continue;
         }
         let Some(path) = header.path().map(|p| p.to_string()) else {
@@ -106,12 +136,17 @@ fn watch_props(conn: &Connection, sink: &Sink) -> Result<()> {
 }
 
 /// openvpn3's session manager starting or stopping.
-fn watch_names(conn: &Connection, sink: &Sink) -> Result<()> {
+fn watch_names(conn: &Connection, _: &Owner, sink: &Sink) -> Result<()> {
     let r = rule("org.freedesktop.DBus", "NameOwnerChanged")
+        .sender("org.freedesktop.DBus")
         .path("/org/freedesktop/DBus")
         .build()?;
     for msg in dbus::signals(conn, r, 64)? {
         let Ok(msg) = msg else { continue };
+        // Only the bus itself can send as org.freedesktop.DBus.
+        if msg.header().sender().map(|s| s.as_str()) != Some("org.freedesktop.DBus") {
+            continue;
+        }
         let Ok((name, _, _)) = msg.body().deserialize::<(String, String, String)>() else {
             continue;
         };
@@ -126,15 +161,16 @@ fn watch_names(conn: &Connection, sink: &Sink) -> Result<()> {
     Err(anyhow!("the system bus closed"))
 }
 
-type Watcher = fn(&Connection, &Sink) -> Result<()>;
+type Watcher = fn(&Connection, &Owner, &Sink) -> Result<()>;
 
 /// Keeps a watcher alive; says [`Signal::Gone`] when the bus itself is.
-fn keep(conn: &Connection, sink: &Sink, name: &'static str, f: Watcher) {
+fn keep(conn: &Connection, owner: &Owner, sink: &Sink, name: &'static str, f: Watcher) {
     let conn = conn.clone();
+    let owner = owner.clone();
     let sink = sink.clone();
     std::thread::spawn(move || {
         loop {
-            if let Err(e) = f(&conn, &sink) {
+            if let Err(e) = f(&conn, &owner, &sink) {
                 eprintln!("tablet: {name} watcher: {e:#}");
             }
             if !dbus::bus_alive(&conn) {
@@ -147,11 +183,7 @@ fn keep(conn: &Connection, sink: &Sink, name: &'static str, f: Watcher) {
 }
 
 impl Driver for Openvpn3 {
-    fn alive(&self) -> bool {
-        dbus::has_owner(&self.conn, BUS)
-    }
-
-    fn sessions(&self) -> Result<Vec<Session>> {
+    fn sessions(&self) -> Result<Option<Scan>> {
         dbus::sessions(&self.conn)
     }
 
@@ -160,10 +192,11 @@ impl Driver for Openvpn3 {
     }
 
     fn watch(&self, sink: Sink) {
-        keep(&self.conn, &sink, "session manager", watch_manager);
-        keep(&self.conn, &sink, "status", watch_status);
-        keep(&self.conn, &sink, "properties", watch_props);
-        keep(&self.conn, &sink, "names", watch_names);
+        let owner = Owner::default();
+        keep(&self.conn, &owner, &sink, "session manager", watch_manager);
+        keep(&self.conn, &owner, &sink, "status", watch_status);
+        keep(&self.conn, &owner, &sink, "properties", watch_props);
+        keep(&self.conn, &owner, &sink, "names", watch_names);
     }
 
     /// `openvpn3 session-start --config <ovpn>`; openvpn3 opens the web

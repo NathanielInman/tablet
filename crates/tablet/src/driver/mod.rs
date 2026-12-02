@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tablet_core::checks::Dns;
 use tablet_core::config::{Config, DoctorConfig};
 use tablet_core::doctor::Doctor;
-use tablet_core::openvpn::{Session, Status};
+use tablet_core::openvpn::{Scan, Session, Status};
 
 #[cfg(target_os = "linux")]
 pub mod dbus;
@@ -41,11 +41,10 @@ pub enum Signal {
 pub type Sink = Arc<dyn Fn(Signal) + Send + Sync>;
 
 pub trait Driver: Send + Sync {
-    /// The client's service is running. A driver never starts the client
-    /// just to answer.
-    fn alive(&self) -> bool;
-    /// Every session, read whole.
-    fn sessions(&self) -> Result<Vec<Session>>;
+    /// Every session, read whole. `None` when the client's service is not
+    /// running; a driver never starts the client just to answer. An error
+    /// says nothing about which sessions exist.
+    fn sessions(&self) -> Result<Option<Scan>>;
     /// One session, read whole.
     fn session(&self, path: &str) -> Result<Session>;
     /// Starts following the client on threads of its own. Call it before

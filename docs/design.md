@@ -115,17 +115,24 @@ Read:
   `backend_pid`.
 - Signals: `SessionManagerEvent` (created, destroyed) on the manager,
   `StatusChange` and `AttentionRequired` on a session, `PropertiesChanged`,
-  and `NameOwnerChanged` for the manager's name. A signal about a session
-  makes the daemon read that session whole on a helper thread.
+  and `NameOwnerChanged` for the manager's name. Only signals sent by the
+  connection that owns the manager's name count: the system bus lets any
+  local user send any signal, to everyone or to one connection. A signal
+  about a session makes the daemon read that session whole on its reader
+  thread, which turns a burst of signals into one read.
 - openvpn3 does not promise to send every listener every status change, so
   while any session exists (or a start is running) the daemon reads every
   session every 5 seconds. With no session nothing is read.
-- The daemon never calls the manager while nobody owns its name: the bus
-  would start it. It starts with the first `session-start`.
+- The daemon never starts the manager to ask it something: it calls it by
+  its owner's unique name, which the bus never activates. The manager
+  starts with the first `session-start`.
 
-A path is never reused, so a session that a scan no longer lists is buried:
-a read of it that started before it went (a signal's helper thread) is
-ignored when it comes back late.
+Reads run on threads of their own and come back in any order, so each is
+numbered when it begins. A session is gone only when a scan that began after
+everything known of it no longer lists it; a read that began before that is
+ignored when it comes back late, and an older scan never undoes a newer one.
+A session that is listed but cannot be read (its backend hangs) keeps what
+was last known of it, and a scan that fails altogether changes nothing.
 
 Act:
 

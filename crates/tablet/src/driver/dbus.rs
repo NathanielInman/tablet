@@ -14,7 +14,7 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::time::Duration;
 use tablet_core::checks::Dns;
-use tablet_core::openvpn::{BUS, IFACE, MANAGER_PATH, Props, Session, Value};
+use tablet_core::openvpn::{BUS, IFACE, MANAGER_PATH, Props, Scan, Session, Value};
 use zbus::{Connection, DynamicType, MatchRule, Message, MessageStream, OwnedVariant, Variant};
 
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
@@ -135,49 +135,94 @@ pub fn bus_alive(conn: &Connection) -> bool {
     dbus_call(conn, "GetId", &()).is_ok()
 }
 
-/// Someone owns the name. Asked before calling openvpn3, because a call to
-/// a name nobody owns makes the bus start the service, and Tablet only
-/// starts openvpn3 when you connect.
+/// Someone owns the name.
 pub fn has_owner(conn: &Connection, name: &str) -> bool {
-    dbus_call(conn, "NameHasOwner", &(name,))
-        .ok()
-        .and_then(|m| m.body().deserialize::<bool>().ok())
-        .unwrap_or(false)
+    owner(conn, name).is_ok_and(|o| o.is_some())
 }
 
-/// Every session path the session manager lists for this user.
-pub fn session_paths(conn: &Connection) -> Result<Vec<String>> {
+/// The connection that owns a name, or `None` when nobody does. An error is
+/// the bus not answering, which says nothing either way.
+///
+/// openvpn3 is always called through its owner's unique name: a call to the
+/// well-known name of a service nobody runs makes the bus start it, and
+/// Tablet only starts openvpn3 when you connect.
+pub fn owner(conn: &Connection, name: &str) -> Result<Option<String>> {
+    match dbus_call(conn, "GetNameOwner", &(name,)) {
+        Ok(m) => Ok(Some(m.body().deserialize::<String>()?)),
+        Err(e) if no_owner(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn no_owner(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<zbus::Error>(),
+        Some(zbus::Error::MethodError(name, _, _))
+            if name.as_str() == "org.freedesktop.DBus.Error.NameHasNoOwner"
+    )
+}
+
+fn manager(conn: &Connection) -> Result<String> {
+    owner(conn, BUS)?.ok_or_else(|| anyhow!("openvpn3's session manager is not running"))
+}
+
+fn get_session(conn: &Connection, manager: &str, path: &str) -> Result<Session> {
+    let reply = call(conn, manager, path, PROPERTIES, "GetAll", &(IFACE,))?;
+    let map: HashMap<String, OwnedVariant> = reply.body().deserialize()?;
+    Ok(Session::from_props(path, &props(&map)))
+}
+
+/// One session, read whole.
+pub fn session(conn: &Connection, path: &str) -> Result<Session> {
+    get_session(conn, &manager(conn)?, path)
+}
+
+/// Every session the session manager lists for this user, read whole.
+/// `None` when the session manager is not running. A session that is listed
+/// but cannot be read is still listed: one slow backend is not a session
+/// that ended.
+pub fn sessions(conn: &Connection) -> Result<Option<Scan>> {
+    let Some(manager) = owner(conn, BUS)? else {
+        return Ok(None);
+    };
     let reply = call(
         conn,
-        BUS,
+        &manager,
         MANAGER_PATH,
         IFACE,
         "FetchAvailableSessions",
         &(),
     )?;
     let paths: Vec<zbus::OwnedObjectPath> = reply.body().deserialize()?;
-    Ok(paths.into_iter().map(|p| p.to_string()).collect())
-}
-
-/// One session, read whole.
-pub fn session(conn: &Connection, path: &str) -> Result<Session> {
-    let reply = call(conn, BUS, path, PROPERTIES, "GetAll", &(IFACE,))?;
-    let map: HashMap<String, OwnedVariant> = reply.body().deserialize()?;
-    Ok(Session::from_props(path, &props(&map)))
-}
-
-/// Every session, read whole. A session that vanishes between the list and
-/// the read is skipped.
-pub fn sessions(conn: &Connection) -> Result<Vec<Session>> {
-    Ok(session_paths(conn)?
-        .into_iter()
-        .filter_map(|p| session(conn, &p).ok())
-        .collect())
+    let listed: Vec<String> = paths.into_iter().map(|p| p.to_string()).collect();
+    // At once, so a hung backend costs one timeout and not one each.
+    let sessions = std::thread::scope(|t| {
+        let reads: Vec<_> = listed
+            .iter()
+            .map(|path| {
+                let manager = &manager;
+                (path, t.spawn(move || get_session(conn, manager, path)))
+            })
+            .collect();
+        reads
+            .into_iter()
+            .filter_map(|(path, h)| match h.join() {
+                Ok(Ok(s)) => Some(s),
+                Ok(Err(e)) => {
+                    eprintln!("tablet: reading {path}: {e:#}");
+                    None
+                }
+                Err(_) => None,
+            })
+            .collect()
+    });
+    Ok(Some(Scan { listed, sessions }))
 }
 
 /// Calls a session method with no arguments: `Disconnect`, `Restart`.
 pub fn session_call(conn: &Connection, path: &str, method: &str) -> Result<()> {
-    call(conn, BUS, path, IFACE, method, &())
+    let manager = manager(conn)?;
+    call(conn, &manager, path, IFACE, method, &())
         .map_err(|e| anyhow!("openvpn3 refused {method}: {}", short(&e)))?;
     Ok(())
 }
