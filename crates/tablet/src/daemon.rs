@@ -557,8 +557,7 @@ fn check_dns(d: &Shared, p: &tablet_core::config::Profile, device: &str, r: &mut
         }
     };
     r.dns_missing = dns.missing(&p.dns, &p.zones);
-    if p.apply_dns && !r.dns_missing.is_empty() {
-        let (servers, domains) = dns.with(&p.dns, &p.zones);
+    if let Some((servers, domains)) = dns.plan(p) {
         // What was refused once is refused again: not until the link, the
         // profile or the daemon changes.
         let attempt = format!("{device} {servers:?} {domains:?}");

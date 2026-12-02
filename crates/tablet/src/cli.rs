@@ -19,9 +19,12 @@ const HELP: &str = "\
 tablet: the VPN lamp for waybar, around openvpn3
 
 Usage:
-  tablet connect [profile]          start a session (no profile: the default one)
+  tablet connect [profile] [--wait]
+                                    start a session (no profile: the default one;
+                                    --wait: until it works, exit 75 if it fails)
   tablet disconnect [profile|--all]  end a profile's session, or every session
-  tablet reconnect [profile]        end the session and start a new one
+  tablet reconnect [profile] [--wait]
+                                    end the session and start a new one
   tablet ack [profile]              dismiss a dropped or failed profile
   tablet signin [profile]           open the waiting sign-in page again
   tablet check [profile]            check now: probes, DNS and traffic (exit 75
@@ -98,9 +101,9 @@ const SPECS: &[Spec] = &[
     ),
     with_valued(with_flags(spec(&["show"], 0), &["--center"]), &["--tab"]),
     spec(&["hide"], 0),
-    spec(&["connect", "up"], 1),
+    with_flags(spec(&["connect", "up"], 1), &["--wait"]),
     with_flags(spec(&["disconnect", "down"], 1), &["--all"]),
-    spec(&["reconnect"], 1),
+    with_flags(spec(&["reconnect"], 1), &["--wait"]),
     spec(&["ack", "dismiss"], 1),
     spec(&["signin", "sign-in"], 1),
     spec(&["check"], 1),
@@ -252,7 +255,18 @@ pub fn run(args: &[String]) -> Result<i32> {
             }
             Ok(0)
         }
-        "connect" => self::command(Request::Connect { profile }),
+        "connect" | "reconnect" => {
+            let wait = profile.clone();
+            let req = if name == "connect" {
+                Request::Connect { profile }
+            } else {
+                Request::Reconnect { profile }
+            };
+            match self::command(req)? {
+                0 if a.flag("--wait") => wait_for(wait),
+                code => Ok(code),
+            }
+        }
         "disconnect" if a.flag("--all") && profile.is_some() => {
             Ok(misused(name, "name a profile or say --all, not both"))
         }
@@ -264,7 +278,6 @@ pub fn run(args: &[String]) -> Result<i32> {
                 Some(profile.map_or_else(default_name, Ok)?)
             },
         }),
-        "reconnect" => self::command(Request::Reconnect { profile }),
         "ack" => self::command(Request::Ack { profile }),
         "signin" => self::command(Request::OpenSignIn { profile }),
         "check" => check(profile),
@@ -315,6 +328,46 @@ fn command(req: Request) -> Result<i32> {
         println!("{m}");
     }
     Ok(0)
+}
+
+/// Waits until a profile that was just connected works, or does not.
+fn wait_for(profile: Option<String>) -> Result<i32> {
+    let name = profile.map_or_else(default_name, Ok)?;
+    let mut said = None;
+    loop {
+        std::thread::sleep(Duration::from_millis(400));
+        let Some(s) = snapshot() else {
+            return Err(anyhow!("the daemon went away"));
+        };
+        let p = s
+            .profile(&name)
+            .ok_or_else(|| anyhow!(unknown_profile(&s, &name)))?;
+        if p.usable {
+            println!("{name} is connected");
+            return Ok(0);
+        }
+        match p.phase {
+            Phase::Failed | Phase::Dropped | Phase::Stale | Phase::Off => {
+                println!(
+                    "{name} is {}{}",
+                    p.phase.label(),
+                    p.reason
+                        .as_deref()
+                        .map(|r| format!(": {r}"))
+                        .unwrap_or_default()
+                );
+                return Ok(VPN_DOWN);
+            }
+            Phase::SignIn if said != Some(Phase::SignIn) => {
+                println!(
+                    "{name} waits for you: {}",
+                    p.reason.as_deref().unwrap_or("a sign-in")
+                );
+            }
+            _ => {}
+        }
+        said = Some(p.phase);
+    }
 }
 
 /// Asks the daemon to quit and waits until that daemon is gone.
@@ -1303,22 +1356,36 @@ fn doctor_desktop() {
     }
     match tablet_core::waybar::config_path() {
         Some(p) => {
-            let has = std::fs::read_to_string(&p)
-                .unwrap_or_default()
-                .contains("tablet bar");
+            let text = std::fs::read_to_string(&p).unwrap_or_default();
+            let runs = text.contains("tablet bar");
+            // Defining the module is not showing it.
+            let listed = text.matches("\"custom/tablet\"").count() > 1;
             report(
-                Some(has),
+                match (runs, listed) {
+                    (true, true) => Some(true),
+                    // It may be listed in a file this one includes.
+                    (true, false) => None,
+                    (false, _) => Some(false),
+                },
                 "waybar config",
                 &format!(
                     "{}: {}",
                     paths::tilde(&p),
-                    if has {
-                        "has `tablet bar`"
-                    } else {
-                        "no module runs `tablet bar`"
+                    match (runs, listed) {
+                        (true, true) => "runs `tablet bar` and lists \"custom/tablet\"",
+                        (true, false) =>
+                            "runs `tablet bar`, but \"custom/tablet\" is in no modules list here",
+                        (false, _) => "no module runs `tablet bar`",
                     }
                 ),
             );
+            if text.contains("tablet flip") {
+                report(
+                    None,
+                    "waybar config",
+                    "`tablet flip` is gone; a click runs `tablet toggle` (README, Waybar)",
+                );
+            }
         }
         None => report(None, "waybar config", "not found"),
     }
@@ -1368,7 +1435,10 @@ fn doctor(repair: bool) -> Result<i32> {
         None => report(
             None,
             "config",
-            "no config file: sessions show, but the lamp has nothing to connect",
+            &format!(
+                "no {} yet: write a [[profile]] with a name and an ovpn file there (packaging/examples/config.toml shows every key)",
+                paths::tilde(&paths::config_file())
+            ),
         ),
     }
     for p in &cfg.profiles {

@@ -183,10 +183,14 @@ pub fn tooltip(s: &Snapshot) -> String {
 /// What the bar shows while the daemon cannot be reached.
 pub fn offline(cfg: &Config) -> BarLine {
     BarLine {
-        text: escape(&cfg.bar.icon_off),
+        text: escape(&if cfg.bar.words {
+            format!("{} offline", cfg.bar.icon_off).trim().to_string()
+        } else {
+            cfg.bar.icon_off.clone()
+        }),
         class: vec!["offline".into()],
         alt: "offline".into(),
-        tooltip: "The Tablet daemon is not running".into(),
+        tooltip: "The Tablet daemon is not running, so nothing here is known.\n`tablet doctor` says why; `tablet restart` starts it.".into(),
     }
 }
 

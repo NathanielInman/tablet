@@ -12,7 +12,8 @@ _tablet() {
         return
     fi
     case ${COMP_WORDS[1]} in
-        connect | reconnect | ack | signin | check) COMPREPLY=($(compgen -W "$(_tablet_profiles)" -- "$cur")) ;;
+        connect | reconnect) COMPREPLY=($(compgen -W "--wait $(_tablet_profiles)" -- "$cur")) ;;
+        ack | signin | check) COMPREPLY=($(compgen -W "$(_tablet_profiles)" -- "$cur")) ;;
         disconnect) COMPREPLY=($(compgen -W "--all $(_tablet_profiles)" -- "$cur")) ;;
         need) COMPREPLY=($(compgen -W "--reason --timeout -- $(_tablet_profiles)" -- "$cur")) ;;
         toggle | show) COMPREPLY=($(compgen -W "--tab --center now checks doctor history" -- "$cur")) ;;

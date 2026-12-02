@@ -24,6 +24,9 @@ pub fn parse_target(s: &str) -> Result<(String, u16), String> {
     if s.is_empty() {
         return Err("empty".into());
     }
+    if s.contains("://") || s.contains('/') {
+        return Err("a probe is host:port, not a URL or a path".into());
+    }
     if let Some(rest) = s.strip_prefix('[') {
         let (host, after) = rest.split_once(']').ok_or("no closing ]")?;
         let port = match after.strip_prefix(':') {
@@ -335,6 +338,13 @@ impl Dns {
             .any(|d| is_root(d) || crate::route::under(zone, d))
     }
 
+    /// What to set on the link for a profile: nothing unless it says
+    /// `apply_dns` and something is missing.
+    pub fn plan(&self, p: &crate::config::Profile) -> Option<(Vec<IpAddr>, Vec<(String, bool)>)> {
+        (p.apply_dns && !self.missing(&p.dns, &p.zones).is_empty())
+            .then(|| self.with(&p.dns, &p.zones))
+    }
+
     /// The link's DNS with what is missing added, as `(servers, domains)`,
     /// each domain with whether it is routing-only. What openvpn3 set stays:
     /// replacing it would take away names the profile does not list.
@@ -550,6 +560,8 @@ mod tests {
         assert_eq!(parse_target("[fd00::1]"), Ok(("fd00::1".into(), 443)));
         assert_eq!(parse_target("fd00::1"), Ok(("fd00::1".into(), 443)));
         assert!(parse_target("host:http").is_err());
+        let e = parse_target("https://wiki.corp.example.com/x").unwrap_err();
+        assert!(e.contains("host:port"), "{e}");
         assert!(parse_target(":22").is_err());
         assert!(parse_target("").is_err());
     }
@@ -621,6 +633,25 @@ mod tests {
         let mut none = dns(&["~corp.example.com"]);
         none.servers.clear();
         assert_eq!(none.missing(&[], &zone), vec!["any resolver"]);
+    }
+
+    #[test]
+    fn only_apply_dns_changes_a_link() {
+        let mut p = crate::config::Profile {
+            zones: strings(&["corp.example.com"]),
+            ..Default::default()
+        };
+        let have = Dns {
+            servers: strings(&["10.8.0.2"]),
+            ..Default::default()
+        };
+        assert!(!have.missing(&p.dns, &p.zones).is_empty());
+        assert_eq!(have.plan(&p), None);
+        p.apply_dns = true;
+        let (_, domains) = have.plan(&p).unwrap();
+        assert_eq!(domains, vec![("corp.example.com".to_string(), true)]);
+        p.zones.clear();
+        assert_eq!(have.plan(&p), None, "nothing missing");
     }
 
     #[test]

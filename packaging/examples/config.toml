@@ -6,6 +6,9 @@
 [[profile]]
 name = "work"
 ovpn = "~/work.ovpn"
+# The profile `tablet connect` and the like mean when none is named. Without
+# one, the first.
+default = false
 # Resolvers and domains the tunnel's DNS should have. Tablet checks them
 # while connected; with apply_dns = true it adds the missing ones.
 dns = ["10.8.0.2"]
@@ -20,7 +23,10 @@ host = "*.cloud.example.com"
 note = "public endpoints; use the cloud gateway, not the VPN"
 
 [bar]
-words = true
+icon_on = "\U000F0318"       # while a tunnel is up
+icon_off = "\U000F0319"      # otherwise
+icon_broken = "\uF0AD"       # while openvpn3 cannot start
+words = true                 # a word beside the glyph when it is not just on or off
 namespace = "waybar"
 
 [checks]
@@ -35,7 +41,7 @@ start_timeout = 300
 opener = "xdg-open"
 
 [doctor]
-binaries = ["/usr/bin/openvpn3", "/usr/lib/openvpn3-linux"]
+binaries = ["/usr/bin/openvpn3", "/usr/lib/openvpn3-linux", "/usr/libexec/openvpn3-linux"]
 repair = ""     # e.g. "paru -S --rebuild openvpn3" for the AUR package
 terminal = ""   # e.g. "kitty --hold sh -c"
 
@@ -46,4 +52,6 @@ gap = 8.0
 addresses = false
 
 [theme]
-from = "waybar"
+from = "waybar"   # or "none"
+# accent = "#88c0d0"
+# font = "PragmataPro"

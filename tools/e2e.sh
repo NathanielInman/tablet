@@ -11,9 +11,14 @@ set -euo pipefail
 if [[ -z ${TABLET_E2E_INNER:-} ]]; then
   bin=$(realpath "${1:-target/debug/tablet}")
   [[ -x $bin ]] || { echo "e2e: no tablet at $bin (cargo build first)" >&2; exit 1; }
-  # A private bus, and nothing from the desktop this may run on.
+  # A private bus, and nothing from the desktop this may run on. The bus could
+  # start an openvpn3 (it only leaves a note), which nothing here may do.
+  data=$(mktemp -d /tmp/tb-e2e-data.XXXXXX)
+  mkdir -p "$data/dbus-1/services"
+  printf '[D-BUS Service]\nName=net.openvpn.v3.sessions\nExec=/usr/bin/env touch %s/activated\n' "$data" \
+    > "$data/dbus-1/services/net.openvpn.v3.sessions.service"
   exec env -u HYPRLAND_INSTANCE_SIGNATURE -u WAYLAND_DISPLAY -u SWAYSOCK -u NIRI_SOCKET \
-    TABLET_E2E_INNER=1 TABLET_BIN="$bin" \
+    XDG_DATA_HOME="$data" TABLET_E2E_INNER=1 TABLET_BIN="$bin" \
     dbus-run-session -- "$0"
 fi
 
@@ -80,7 +85,7 @@ cleanup() {
   kill "${pids[@]}" 2>/dev/null || true
   # Over its own socket, never by name: the machine may run a real one.
   ask_daemon '{"cmd":"quit"}' >/dev/null 2>&1 || true
-  rm -rf "$root"
+  rm -rf "$root" "${XDG_DATA_HOME:?}"
 }
 trap cleanup EXIT
 
@@ -111,11 +116,16 @@ path() { "$tablet" status --json | jq -r '.profiles[0].session.path'; }
 run() { "$tablet" "$@" > "$root/run.out" 2>&1 || fail "tablet $* ($(cat "$root/run.out"))"; }
 
 $fake serve &
-pids+=($!)
+servepid=$!
+pids+=($servepid)
 expect "the fake openvpn3 owns its name" 'gdbus introspect --session --dest net.openvpn.v3.sessions --object-path /net/openvpn/v3/sessions'
+
+# (That introspection may itself have made the bus start one.)
+rm -f "$XDG_DATA_HOME/activated"
 
 "$tablet" bar > "$root/bar.out" &
 pids+=($!)
+barpid=$!
 expect "the bar starts the daemon and shows a dim lamp" '[[ $(lamp) == off ]]'
 expect "the profile is off" '[[ $(phase) == off ]]'
 
@@ -324,5 +334,33 @@ passed=$((passed + 1)); echo "ok   need of a profile that does not exist is not 
 
 # Every module state came with a tooltip.
 expect "the bar line has a tooltip" 'tail -1 "$root/bar.out" | jq -e ".tooltip | length > 10"'
+
+# The bar's own lock: a second daemon leaves the first one be.
+set +e; "$tablet" daemon 2> /dev/null; code=$?; set -e
+[[ $code == 75 ]] || fail "a second daemon exited $code"
+passed=$((passed + 1)); echo "ok   a second daemon gives way"
+
+# connect --wait says how it went.
+run connect --wait
+expect "connect --wait returns with a tunnel that works" 'grep -q "work is connected" "$root/run.out" && [[ $("$tablet" status --json | jq ".profiles[0].usable") == true ]]'
+
+# openvpn3's session manager goes away: dropped, and nobody brings it back.
+kill $servepid; wait $servepid 2> /dev/null || true
+expect "a session manager that goes away is a drop" '[[ $(phase) == dropped ]]'
+"$tablet" check > /dev/null || true
+"$tablet" why wiki.corp.example.com > /dev/null || true
+"$tablet" doctor > /dev/null || true
+gdbus emit --session --object-path /net/openvpn/v3/sessions/fake1 --signal net.openvpn.v3.sessions.AttentionRequired \
+  "uint32 1" "uint32 1" "''"
+sleep 6
+expect "nothing starts openvpn3 just to ask it" '[[ ! -e $XDG_DATA_HOME/activated ]]'
+
+# A daemon that hangs is said to, soon, and can be ended.
+kill -STOP "$(cat "$TABLET_RUNTIME_DIR/daemon.lock")"
+kill $barpid; wait $barpid 2> /dev/null || true
+set +e; timeout 12 "$tablet" signin 2> "$root/hang.err"; code=$?; set -e
+[[ $code == 1 ]] && grep -q "does not answer" "$root/hang.err" || fail "a hung daemon: exit $code, $(cat "$root/hang.err")"
+"$tablet" restart --force > /dev/null
+expect "restart --force ends a daemon that hangs" '[[ $(phase) == dropped ]]'
 
 echo "e2e: $passed checks passed"

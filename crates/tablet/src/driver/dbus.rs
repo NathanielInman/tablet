@@ -154,12 +154,11 @@ pub fn owner(conn: &Connection, name: &str) -> Result<Option<String>> {
     }
 }
 
+/// zbus gives the bus's own errors as a type of its own or as a method error,
+/// depending on the version; both spell the name.
 fn no_owner(e: &anyhow::Error) -> bool {
-    matches!(
-        e.downcast_ref::<zbus::Error>(),
-        Some(zbus::Error::MethodError(name, _, _))
-            if name.as_str() == "org.freedesktop.DBus.Error.NameHasNoOwner"
-    )
+    e.to_string()
+        .contains("org.freedesktop.DBus.Error.NameHasNoOwner")
 }
 
 fn manager(conn: &Connection) -> Result<String> {

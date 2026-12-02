@@ -153,7 +153,11 @@ pub struct DoctorConfig {
 impl Default for DoctorConfig {
     fn default() -> Self {
         DoctorConfig {
-            binaries: vec!["/usr/bin/openvpn3".into(), "/usr/lib/openvpn3-linux".into()],
+            binaries: vec![
+                "/usr/bin/openvpn3".into(),
+                "/usr/lib/openvpn3-linux".into(),
+                "/usr/libexec/openvpn3-linux".into(),
+            ],
             repair: String::new(),
             terminal: String::new(),
         }
@@ -367,6 +371,54 @@ mod tests {
         let c = Config::parse(sample).unwrap();
         assert_eq!(c.profiles.len(), 1);
         assert_eq!(c.default_profile().unwrap().name, "work");
+    }
+
+    #[test]
+    fn the_sample_config_has_every_key_with_its_default() {
+        let sample = include_str!("../../../packaging/examples/config.toml");
+        let mut c = Config::parse(sample).unwrap();
+        c.profiles.clear();
+        // Accent and font have no default; theirs are only shown.
+        assert_eq!(c, Config::default());
+        let keys: Vec<String> = [
+            "icon_on",
+            "icon_off",
+            "icon_broken",
+            "words",
+            "namespace",
+            "every",
+            "timeout",
+            "silence",
+            "grace",
+            "command",
+            "start_timeout",
+            "opener",
+            "binaries",
+            "repair",
+            "terminal",
+            "width",
+            "max_height",
+            "gap",
+            "addresses",
+            "from",
+            "accent",
+            "font",
+            "name",
+            "ovpn",
+            "default",
+            "dns",
+            "zones",
+            "apply_dns",
+            "probes",
+            "host",
+            "note",
+        ]
+        .iter()
+        .map(|k| format!("{k} = "))
+        .collect();
+        for k in keys {
+            assert!(sample.contains(&k), "the sample has no `{k}`");
+        }
     }
 
     #[test]

@@ -34,23 +34,36 @@ Clicking the module opens a drawer
 .RB ( tablet\-board ).
 .SH COMMANDS
 .TP
-.BI connect " \fR[\fPprofile\fR]\fP"
+.BI connect " \fR[\fPprofile\fR] [\fP\-\-wait\fR]\fP"
 Start a session for the profile, or the default profile.
 A stale, failed or dropped profile is reconnected.
+With
+.B \-\-wait
+return once it works (0) or does not (75).
+Also
+.BR up .
 .TP
 .BI disconnect " \fR[\fPprofile\fR|\fP\-\-all\fR]\fP"
 End the profile's sessions, or every session Tablet sees with
 .BR \-\-all .
+Cancels a connect that is under way.
+Also
+.BR down .
 .TP
-.BI reconnect " \fR[\fPprofile\fR]\fP"
+.BI reconnect " \fR[\fPprofile\fR] [\fP\-\-wait\fR]\fP"
 End the profile's session and start a new one.
 .TP
 .BI ack " \fR[\fPprofile\fR]\fP"
 Dismiss a dropped or failed profile; a failed session that lingers is
 disconnected.
+Without a profile, every red one.
+Also
+.BR dismiss .
 .TP
 .BI signin " \fR[\fPprofile\fR]\fP"
 Open the sign\-in page openvpn3 is waiting on again.
+Also
+.BR sign\-in .
 .TP
 .BI check " \fR[\fPprofile\fR]\fP"
 Check now and print each probe, the DNS and the traffic counters.
@@ -80,7 +93,11 @@ openvpn3's health.
 .TP
 .BR history " [" \-\-count
 .IR n ]
-What happened, newest first: connected, reconnected, stale, recovered,
+What happened, newest first
+.RB ( \-n
+is short for
+.BR \-\-count ):
+connected, reconnected, stale, recovered,
 failed, dropped, disconnected, broken, repaired.
 .TP
 .BR doctor " [" \-\-repair ]
@@ -98,6 +115,9 @@ Open or close the drawer from the clicked icon (for
 on a tab:
 .BR now ", " checks ", " doctor " or " history .
 Without one it opens on what needs you.
+Also
+.BR flip ,
+which an older bar config may run.
 .TP
 .BI show " \fR[\fP\-\-tab name\fR] [\fP\-\-center\fR]\fP"
 Open the drawer.

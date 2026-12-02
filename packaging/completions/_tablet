@@ -36,7 +36,8 @@ _tablet() {
         return
     fi
     case $words[2] in
-        connect|reconnect|ack|signin|check) _tablet_profiles ;;
+        connect|reconnect) _arguments '--wait[until it works or fails]' '1:profile:_tablet_profiles' ;;
+        ack|signin|check) _tablet_profiles ;;
         disconnect) _arguments '--all[every session]' '1:profile:_tablet_profiles' ;;
         need) _arguments '--reason[why the agent needs it]:text' '--timeout[seconds to wait for you]:seconds' '1:profile:_tablet_profiles' ;;
         toggle|show) _arguments '--tab[the tab to open on]:tab:(now checks doctor history)' '--center[open centered]' ;;
