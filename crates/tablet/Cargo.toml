@@ -19,7 +19,18 @@ bar-anchor.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+# Config changes: inotify on Linux, FSEvents on macOS, ReadDirectoryChangesW
+# on Windows.
+notify = "8"
+
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+# openvpn3-linux and systemd-resolved live on the system bus.
+[target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "6", default-features = false, features = ["default-rt"] }
 # The Stream trait, to read zbus's signal streams one at a time.
 futures-core = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_WindowsProgramming"] }

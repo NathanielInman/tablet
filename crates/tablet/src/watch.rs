@@ -1,108 +1,67 @@
-//! File changes from inotify, so the daemon sleeps until the config changes
-//! instead of checking it on a timer.
+//! File changes from the system's file watcher (inotify on Linux, FSEvents
+//! on macOS, ReadDirectoryChangesW on Windows), so the daemon sleeps until
+//! the config changes instead of checking it on a timer.
 //!
 //! The directory is watched, not the file: most editors save by writing a
 //! new file and renaming it over the old one, which a watch on the old file
 //! never sees.
 
-use std::ffi::CString;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use notify::event::{AccessKind, AccessMode, EventKind, ModifyKind};
+use notify::{RecursiveMode, Watcher};
 use std::path::Path;
+use std::sync::mpsc;
 
-/// `wd`, `mask`, `cookie` and `len` before each event's name.
-const HEADER: usize = 16;
-
-/// The mask and name of each event in what was read from an inotify fd.
-pub fn events(buf: &[u8]) -> Vec<(u32, String)> {
-    let word = |at: usize| u32::from_ne_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
-    let mut out = vec![];
-    let mut i = 0;
-    while i + HEADER <= buf.len() {
-        let mask = word(i + 4);
-        let len = word(i + 12) as usize;
-        let end = (i + HEADER + len).min(buf.len());
-        // The name is padded with NULs to a multiple of 4 bytes.
-        let name = buf[i + HEADER..end]
-            .split(|b| *b == 0)
-            .next()
-            .unwrap_or(&[]);
-        out.push((mask, String::from_utf8_lossy(name).into_owned()));
-        i += HEADER + len;
-    }
-    out
-}
-
-struct Inotify(OwnedFd);
-
-impl Inotify {
-    fn new() -> Option<Inotify> {
-        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
-        (fd >= 0).then(|| Inotify(unsafe { OwnedFd::from_raw_fd(fd) }))
-    }
-
-    fn add(&self, dir: &Path, mask: u32) -> bool {
-        let Ok(c) = CString::new(dir.as_os_str().as_bytes()) else {
-            return false;
-        };
-        unsafe { libc::inotify_add_watch(self.0.as_raw_fd(), c.as_ptr(), mask) >= 0 }
-    }
-
-    /// Blocks until something happens.
-    fn read(&self) -> Option<Vec<(u32, String)>> {
-        let mut buf = [0u8; 4096];
-        let n = unsafe { libc::read(self.0.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-        (n > 0).then(|| events(&buf[..n as usize]))
+/// An event that means the file has new contents or is gone. On Linux a
+/// write counts once the writer closes the file, so a half-written config
+/// is never read; other systems only say that it was modified.
+fn finished(kind: &EventKind) -> bool {
+    match kind {
+        EventKind::Create(_) | EventKind::Remove(_) => true,
+        EventKind::Modify(ModifyKind::Name(_)) => true,
+        EventKind::Access(AccessKind::Close(AccessMode::Write)) => true,
+        EventKind::Modify(_) => !cfg!(target_os = "linux"),
+        _ => false,
     }
 }
-
-const CHANGES: u32 = libc::IN_CLOSE_WRITE
-    | libc::IN_CREATE
-    | libc::IN_DELETE
-    | libc::IN_MOVED_FROM
-    | libc::IN_MOVED_TO;
-/// The watched directory itself went away.
-const GONE: u32 = libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED;
 
 /// Calls `changed` whenever `file` is written, created, replaced or removed,
 /// and once each time the watch on its directory starts (the file may have
 /// changed while nothing watched it). Waits for the directory to appear
 /// when it does not exist yet. Blocks for good; run it on its own thread.
-/// Returns only when inotify cannot be used.
+/// Returns only when the system's watcher cannot be used.
 pub fn watch_file(file: &Path, changed: impl Fn()) {
     let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
         return;
     };
-    let name = name.to_string_lossy();
     loop {
-        let Some(ino) = Inotify::new() else { return };
+        let (tx, rx) = mpsc::channel();
+        let Ok(mut w) = notify::recommended_watcher(tx) else {
+            return;
+        };
         if dir.is_dir() {
-            if !ino.add(dir, CHANGES | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) {
+            if w.watch(dir, RecursiveMode::NonRecursive).is_err() {
                 return;
             }
             changed();
-            while let Some(evs) = ino.read() {
-                if evs.iter().any(|(_, n)| *n == name) {
+            for ev in &rx {
+                let Ok(ev) = ev else { continue };
+                if finished(&ev.kind) && ev.paths.iter().any(|p| p.file_name() == Some(name)) {
                     changed();
                 }
-                if evs.iter().any(|(m, _)| m & GONE != 0) {
+                // The watched directory itself went away.
+                if !dir.is_dir() {
                     break;
                 }
             }
         } else {
             // Wait for the directory to be created, then watch it.
-            let (Some(parent), Some(dir_name)) = (dir.parent(), dir.file_name()) else {
-                return;
-            };
-            let dir_name = dir_name.to_string_lossy();
-            if !ino.add(parent, libc::IN_CREATE | libc::IN_MOVED_TO) {
+            let Some(parent) = dir.parent() else { return };
+            if w.watch(parent, RecursiveMode::NonRecursive).is_err() {
                 return;
             }
             while !dir.is_dir() {
-                match ino.read() {
-                    Some(evs) if evs.iter().any(|(_, n)| *n == dir_name) => break,
-                    Some(_) => {}
-                    None => return,
+                if rx.recv().is_err() {
+                    return;
                 }
             }
         }
@@ -112,54 +71,57 @@ pub fn watch_file(file: &Path, changed: impl Fn()) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
-    fn event(mask: u32, name: &str) -> Vec<u8> {
-        let mut padded = name.as_bytes().to_vec();
-        padded.resize((name.len() / 4 + 1) * 4, 0);
-        let mut b = vec![];
-        b.extend_from_slice(&1i32.to_ne_bytes());
-        b.extend_from_slice(&mask.to_ne_bytes());
-        b.extend_from_slice(&0u32.to_ne_bytes());
-        b.extend_from_slice(&(padded.len() as u32).to_ne_bytes());
-        b.extend_from_slice(&padded);
-        b
+    fn next(rx: &mpsc::Receiver<()>) -> bool {
+        rx.recv_timeout(Duration::from_secs(10)).is_ok()
     }
 
     #[test]
-    fn reads_packed_events() {
-        let mut buf = event(libc::IN_CREATE, ".config.toml.swp");
-        buf.extend(event(libc::IN_MOVED_TO, "config.toml"));
-        buf.extend(event(libc::IN_IGNORED, ""));
-        assert_eq!(
-            events(&buf),
-            vec![
-                (libc::IN_CREATE, ".config.toml.swp".into()),
-                (libc::IN_MOVED_TO, "config.toml".into()),
-                (libc::IN_IGNORED, String::new()),
-            ]
-        );
-    }
-
-    #[test]
-    fn sees_a_rename_over_the_file() {
-        let dir = std::env::temp_dir().join(format!("tablet-watch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn sees_a_file_replaced_and_its_directory_made() {
+        let root = std::env::temp_dir().join(format!("tablet-watch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = root.join("tablet");
         let file = dir.join("config.toml");
-        let (tx, rx) = std::sync::mpsc::channel();
-        let f = file.clone();
-        std::thread::spawn(move || {
-            watch_file(&f, move || {
-                let _ = tx.send(());
-            })
-        });
-        let wait = || rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
-        // The directory does not exist yet: creating it arms the watch.
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        let (tx, rx) = mpsc::channel();
+        {
+            let file = file.clone();
+            std::thread::spawn(move || {
+                watch_file(&file, || {
+                    let _ = tx.send(());
+                })
+            });
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        // The directory appears: the watch starts and says so once.
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(wait(), "no call when the directory appeared");
-        std::fs::write(dir.join(".config.toml.new"), "[bar]\n").unwrap();
-        std::fs::rename(dir.join(".config.toml.new"), &file).unwrap();
-        assert!(wait(), "no call for a rename over the file");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(next(&rx));
+        std::thread::sleep(Duration::from_millis(300));
+        // An editor's save: a new file renamed over the old one.
+        let tmp = dir.join(".config.toml.swp");
+        std::fs::write(&tmp, "x = 1\n").unwrap();
+        std::fs::rename(&tmp, &file).unwrap();
+        assert!(next(&rx));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_finished_writes_count() {
+        use notify::event::{CreateKind, DataChange, RenameMode};
+        assert!(finished(&EventKind::Create(CreateKind::File)));
+        assert!(finished(&EventKind::Modify(ModifyKind::Name(
+            RenameMode::To
+        ))));
+        assert!(finished(&EventKind::Access(AccessKind::Close(
+            AccessMode::Write
+        ))));
+        assert!(!finished(&EventKind::Access(AccessKind::Open(
+            AccessMode::Any
+        ))));
+        assert_eq!(
+            finished(&EventKind::Modify(ModifyKind::Data(DataChange::Content))),
+            !cfg!(target_os = "linux")
+        );
     }
 }
