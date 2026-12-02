@@ -32,6 +32,9 @@ pub enum Effect {
     End(String),
 }
 
+/// Requests that may wait at once.
+const ASKS_MAX: usize = 16;
+
 /// How long after a cancelled start its session may still turn up.
 const STRAYS_FOR: f64 = 3.0;
 /// How long a disconnect you asked for may take before the session counts
@@ -450,50 +453,57 @@ impl Model {
         self.tracks.get(profile).map(|t| t.fails).unwrap_or(0)
     }
 
-    pub fn set_doctor(&mut self, d: Doctor, now: f64) {
+    /// The doctor looked again; what happened with that, if anything.
+    #[must_use]
+    pub fn set_doctor(&mut self, d: Doctor) -> Option<Effect> {
         let was = self.doctor.broken();
+        let mut effect = None;
         if d.broken() != was && (d.broken() || self.doctor.at > 0.0) {
-            self.history.push(Entry {
-                at: now,
+            let e = Entry {
+                at: d.at,
                 profile: String::new(),
                 what: if d.broken() { "broken" } else { "repaired" }.into(),
                 detail: d.summary(),
-            });
+            };
+            self.history.push(e.clone());
+            effect = Some(Effect::History(e));
         }
         self.doctor = d;
+        effect
     }
 
     pub fn doctor(&self) -> &Doctor {
         &self.doctor
     }
 
-    /// An agent's request; returns its id.
-    pub fn ask(&mut self, mut a: Ask) -> u64 {
+    /// An agent's request; returns its id, or why it cannot wait.
+    pub fn ask(&mut self, mut a: Ask) -> Result<u64, String> {
+        if self.asks.len() >= ASKS_MAX {
+            return Err(format!("{ASKS_MAX} requests are waiting already"));
+        }
         self.next_ask += 1;
         a.id = self.next_ask;
+        a.accepted = false;
         let id = a.id;
         self.asks.push(a);
-        id
+        Ok(id)
     }
 
-    /// You answered a request: the profile to connect, when you said yes.
-    pub fn answer(&mut self, id: u64, connect: bool) -> Option<String> {
-        let i = self.asks.iter().position(|a| a.id == id)?;
-        if connect {
-            self.asks[i].accepted = true;
-            Some(self.asks[i].profile.clone())
-        } else {
-            None
-        }
+    /// You said Connect to a request: the profile to connect. `None` when
+    /// it is not waiting (any more).
+    pub fn accept(&mut self, id: u64, now: f64) -> Option<String> {
+        let a = self.asks.iter_mut().find(|a| a.id == id)?;
+        a.accepted = true;
+        a.accepted_at = now + self.offset;
+        Some(a.profile.clone())
     }
 
-    /// Drops a request (declined, or its agent stopped waiting).
-    pub fn drop_ask(&mut self, id: u64) {
+    /// Takes a request off the list (declined, failed, or its agent stopped
+    /// waiting). False when it was not on it.
+    pub fn drop_ask(&mut self, id: u64) -> bool {
+        let n = self.asks.len();
         self.asks.retain(|a| a.id != id);
-    }
-
-    pub fn ask_ids(&self) -> Vec<u64> {
-        self.asks.iter().map(|a| a.id).collect()
+        self.asks.len() < n
     }
 
     /// The profile's phase as of the last refresh.
@@ -677,15 +687,17 @@ impl Model {
             };
             if v.phase == Phase::Held {
                 settled.push((a.id, Ok(())));
-            } else if a.accepted && v.phase == Phase::Failed && v.since >= a.at {
-                settled.push((
-                    a.id,
-                    Err(format!(
-                        "{} failed to connect: {}",
-                        a.profile,
-                        v.reason.clone().unwrap_or_default()
+            } else if a.accepted && v.since >= a.accepted_at {
+                // What you said yes to did not work out.
+                let why = v.reason.clone().unwrap_or_default();
+                match v.phase {
+                    Phase::Failed | Phase::Dropped | Phase::Stale => settled.push((
+                        a.id,
+                        Err(format!("{} is {}: {why}", a.profile, v.phase.label())),
                     )),
-                ));
+                    Phase::Off => settled.push((a.id, Err("you cancelled it".into()))),
+                    _ => {}
+                }
             }
         }
         for (id, r) in settled {
@@ -1812,15 +1824,18 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
     fn asks_settle_when_the_profile_is_held() {
         let mut m = Model::new(cfg(), None, vec![], vec![]);
         m.refresh(0.0);
-        let id = m.ask(Ask {
-            profile: "work".into(),
-            reason: "nexus".into(),
-            at: 0.0,
-            ..Default::default()
-        });
+        let id = m
+            .ask(Ask {
+                profile: "work".into(),
+                reason: "nexus".into(),
+                at: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
         m.refresh(1.0);
         assert_eq!(m.snap.lamp, "asking");
-        assert_eq!(m.answer(id, true).as_deref(), Some("work"));
+        assert_eq!(m.accept(id, 2.0).as_deref(), Some("work"));
+        assert_eq!(m.accept(99, 2.0), None, "nobody asked that");
         begin(&mut m, 2.0);
         sessions(
             &mut m,
@@ -1831,10 +1846,12 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         assert!(e.contains(&Effect::Resolve(id, Ok(()))));
         assert!(m.snap.asks.is_empty());
 
-        let bad = m.ask(Ask {
-            profile: "nope".into(),
-            ..Default::default()
-        });
+        let bad = m
+            .ask(Ask {
+                profile: "nope".into(),
+                ..Default::default()
+            })
+            .unwrap();
         let e = m.refresh(4.0);
         assert!(matches!(
             e.iter()
@@ -1843,18 +1860,120 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         ));
     }
 
+    fn ask(m: &mut Model) -> u64 {
+        m.ask(Ask {
+            profile: "work".into(),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    fn resolved(e: &[Effect], id: u64) -> Option<Result<(), String>> {
+        e.iter().find_map(|x| match x {
+            Effect::Resolve(i, r) if *i == id => Some(r.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn an_accepted_request_leaves_the_lamp_to_the_connect() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        m.refresh(0.0);
+        let id = ask(&mut m);
+        m.refresh(1.0);
+        assert_eq!(m.snap.lamp, "asking");
+        m.accept(id, 2.0);
+        begin(&mut m, 2.0);
+        m.refresh(2.0);
+        assert_eq!(m.snap.lamp, "connecting");
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::SESS_AUTH_URL, 2.5)],
+            3.0,
+        );
+        m.refresh(3.0);
+        assert_eq!(m.snap.lamp, "signin");
+        assert_eq!(m.snap.asks.len(), 1, "still waiting for it");
+        // Another one waits behind it.
+        let other = ask(&mut m);
+        m.refresh(4.0);
+        assert_eq!(m.snap.lamp, "asking");
+        assert!(m.drop_ask(other));
+        assert!(!m.drop_ask(other));
+    }
+
+    #[test]
+    fn an_accepted_request_settles_however_the_connect_ends() {
+        // Cancelled.
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        m.refresh(0.0);
+        let id = ask(&mut m);
+        m.accept(id, 1.0);
+        begin(&mut m, 1.0);
+        m.refresh(1.0);
+        m.stopping("work", 2.0);
+        assert!(matches!(resolved(&m.refresh(2.0), id), Some(Err(_))));
+        // The session goes away during the sign-in.
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        m.refresh(0.0);
+        let id = ask(&mut m);
+        m.accept(id, 1.0);
+        begin(&mut m, 1.0);
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::SESS_AUTH_URL, 1.5)],
+            2.0,
+        );
+        assert_eq!(resolved(&m.refresh(2.0), id), None);
+        sessions(&mut m, vec![], 3.0);
+        assert!(matches!(resolved(&m.refresh(3.0), id), Some(Err(_))));
+        // It cannot even begin.
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        m.refresh(0.0);
+        let id = ask(&mut m);
+        m.accept(id, 1.0);
+        m.cannot_start("work", "no file".into());
+        let r = resolved(&m.refresh(1.0), id);
+        assert!(matches!(r, Some(Err(e)) if e.contains("no file")));
+        assert!(m.snap.asks.is_empty());
+    }
+
+    #[test]
+    fn a_request_about_a_red_profile_waits_for_its_own_connect() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        sessions(&mut m, vec![], 1.0);
+        m.refresh(1.0);
+        let id = ask(&mut m);
+        m.refresh(2.0);
+        m.accept(id, 3.0);
+        begin(&mut m, 3.0);
+        assert_eq!(
+            resolved(&m.refresh(3.0), id),
+            None,
+            "the old red is not its"
+        );
+    }
+
+    #[test]
+    fn only_so_many_requests_wait() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        for _ in 0..ASKS_MAX {
+            ask(&mut m);
+        }
+        assert!(m.ask(Ask::default()).is_err());
+    }
+
     #[test]
     fn a_broken_openvpn3_shows_on_the_lamp() {
         let mut m = Model::new(cfg(), None, vec![], vec![]);
-        m.set_doctor(
-            Doctor {
-                at: 1.0,
-                checked: 3,
-                missing: vec![("/usr/bin/openvpn3".into(), "libprotobuf.so.36.0.0".into())],
-                ..Default::default()
-            },
-            1.0,
-        );
+        let e = m.set_doctor(Doctor {
+            at: 1.0,
+            checked: 3,
+            missing: vec![("/usr/bin/openvpn3".into(), "libprotobuf.so.36.0.0".into())],
+            ..Default::default()
+        });
+        assert!(matches!(e, Some(Effect::History(h)) if h.what == "broken"));
         let e = m.refresh(1.0);
         assert_eq!(m.snap.lamp, "broken");
         assert!(

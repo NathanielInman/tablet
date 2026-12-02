@@ -278,6 +278,33 @@ expect "the command ran once the profile was held" '[[ -e $root/ran && $(phase) 
 expect "need with the profile held runs at once" '"$tablet" need work -- true'
 run disconnect
 
+# An agent that stops waiting takes its request with it.
+"$tablet" need work --timeout 300 -- true 2> /dev/null &
+needpid=$!
+expect "a request waits" '[[ $(lamp) == asking ]]'
+id=$("$tablet" status --json | jq ".asks[0].id")
+kill -9 $needpid; wait $needpid 2> /dev/null || true
+expect "and goes when its agent does" '[[ $(lamp) == off && $("$tablet" status --json | jq ".asks | length") == 0 ]]'
+ask_daemon "{\"cmd\":\"answer\",\"id\":$id,\"connect\":true}" | grep -q "no longer waiting" || fail "an old request was answered"
+ask_daemon "{\"cmd\":\"answer\",\"id\":$((id + 1)),\"connect\":false}" | grep -q "no longer waiting" || fail "a request was declined before it was made"
+expect "answering it connects nothing" '[[ $(phase) == off ]]'
+
+# Accepted, and the sign-in page waits: the lamp says so, and cancelling tells
+# the agent.
+mode auth-url
+set +e; "$tablet" need work --timeout 30 -- touch "$root/ran2" 2> "$root/need.err" & needpid=$!; set -e
+expect "a request waits again" '[[ $(lamp) == asking ]]'
+ask_daemon "{\"cmd\":\"answer\",\"id\":$("$tablet" status --json | jq ".asks[0].id"),\"connect\":true}" > /dev/null
+expect "an accepted request gives way to the sign-in" '[[ $(lamp) == signin ]]'
+run disconnect
+set +e; wait $needpid; code=$?; set -e
+[[ $code == 75 && ! -e $root/ran2 ]] || fail "need after a cancel exited $code"
+passed=$((passed + 1)); echo "ok   cancelling it tells the agent"
+mode connect
+set +e; "$tablet" need wrok -- true 2> "$root/need.err"; code=$?; set -e
+[[ $code == 1 ]] && grep -q "there is work" "$root/need.err" || fail "need of a profile there is not exited $code: $(cat "$root/need.err")"
+passed=$((passed + 1)); echo "ok   need of a profile that does not exist is not the VPN's fault"
+
 # Every module state came with a tooltip.
 expect "the bar line has a tooltip" 'tail -1 "$root/bar.out" | jq -e ".tooltip | length > 10"'
 

@@ -208,6 +208,62 @@ fn random_token() -> String {
     out
 }
 
+/// The other end is gone. Never blocks, and leaves anything it sent to be
+/// read.
+pub fn hung_up(s: &Stream) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut byte = 0u8;
+        // SAFETY: one byte into a live local, without taking it.
+        let n = unsafe {
+            libc::recv(
+                s.as_raw_fd(),
+                (&raw mut byte).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        n == 0
+            || (n < 0
+                && !matches!(
+                    std::io::Error::last_os_error().kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ))
+    }
+    #[cfg(windows)]
+    {
+        let mut byte = [0u8];
+        if s.set_nonblocking(true).is_err() {
+            return true;
+        }
+        let n = s.peek(&mut byte);
+        let _ = s.set_nonblocking(false);
+        match n {
+            Ok(n) => n == 0,
+            Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+        }
+    }
+}
+
+/// The most one line of a request may hold.
+pub const LINE_MAX: u64 = 256 * 1024;
+
+/// The next line a client sent, or `None` at its end. A line longer than
+/// [`LINE_MAX`] is an error, so a client cannot make the daemon hold more.
+pub fn read_line(r: &mut impl std::io::BufRead) -> std::io::Result<Option<String>> {
+    use std::io::{BufRead, Read};
+    let mut buf = vec![];
+    let n = r.by_ref().take(LINE_MAX + 1).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if n as u64 > LINE_MAX {
+        return Err(std::io::Error::other("line too long"));
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).trim_end().to_string()))
+}
+
 /// A connected pair of streams, for tests.
 pub fn pair() -> std::io::Result<(Stream, Stream)> {
     #[cfg(unix)]
@@ -226,6 +282,32 @@ pub fn pair() -> std::io::Result<(Stream, Stream)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peer_that_hung_up_is_noticed() {
+        use std::io::Write;
+        let (a, mut b) = pair().unwrap();
+        assert!(!hung_up(&a));
+        b.write_all(b"unread").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!hung_up(&a));
+        let (a, b) = pair().unwrap();
+        drop(b);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(hung_up(&a));
+    }
+
+    #[test]
+    fn lines_have_a_limit() {
+        let mut r = BufReader::new(&b"{}\nnot utf-8 \xff\n\nlast"[..]);
+        assert_eq!(read_line(&mut r).unwrap().as_deref(), Some("{}"));
+        assert!(read_line(&mut r).unwrap().unwrap().starts_with("not utf-8"));
+        assert_eq!(read_line(&mut r).unwrap().as_deref(), Some(""));
+        assert_eq!(read_line(&mut r).unwrap().as_deref(), Some("last"));
+        assert_eq!(read_line(&mut r).unwrap(), None);
+        let long = vec![b'x'; LINE_MAX as usize + 2];
+        assert!(read_line(&mut BufReader::new(&long[..])).is_err());
+    }
 
     #[test]
     fn port_files() {

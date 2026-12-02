@@ -207,10 +207,11 @@ pub fn request(req: &Request) -> Result<Reply> {
     exchange(s, req)
 }
 
-/// Sends one request and waits for its reply as long as it takes (an
-/// agent's `ask`).
-pub fn request_patient(req: &Request) -> Result<Reply> {
+/// Sends one request and waits up to `timeout` for its reply (an agent's
+/// `ask`).
+pub fn request_for(req: &Request, timeout: Duration) -> Result<Reply> {
     let s = crate::transport::connect()?;
+    s.set_read_timeout(Some(timeout))?;
     s.set_write_timeout(Some(Duration::from_secs(5)))?;
     exchange(s, req)
 }

@@ -326,7 +326,12 @@ waits: the daemon adds the request (with the requester, the nearest
 ancestor process that is not a shell, the command and its directory),
 lights the lamp `asking` and replies when it settles: once the profile is
 held, or with an error when you say Not now, the connect you accepted fails,
-or `timeout` seconds pass (300; at most 3600). On an error `need` prints why
+goes stale, is cancelled or ends, or `timeout` seconds pass (300; at most
+3600). A request whose agent hangs up is dropped within a second. Once you
+said Connect the request is no longer waiting on you: the lamp and the
+drawer's primary action go on to the connect (a sign-in page, say), and the
+drawer says who is waiting for it. At most 16 requests wait at once, and an
+answer to one that is not waiting is an error. On an error `need` prints why
 and exits 75 without running the command. A request never connects
 anything by itself.
 
@@ -394,13 +399,16 @@ session, or the one `session` names by its path, when no profile claims it)
 and `check` (every connected profile). Replies are `{"ok":true}`
 with optional `snapshot` (`check`, `doctor`, `snapshot`), `message` (what a
 command did), `version` and `stale` (`ping`), or `{"ok":false,"error":..}`.
-`ask` replies only when the request settles.
+`ask` replies only when the request settles. A request line may be at most
+256 KiB.
 
 A `board` subscription receives `{"event":"snapshot","snapshot":{...}}` on
 every change, plus `show`, `toggle`, `hide` and `quit` events. A `bar`
 subscription receives waybar lines, already formatted, only when they
 change. Each subscriber has its own writer thread and a queue of 64 lines;
-one that falls behind is dropped. When a toggle arrives and no drawer is
+one that falls behind or hangs up is dropped. History, `red.json` and the
+log lines about them are written by a thread of their own, so the lock that
+feeds the bar never waits for a disk or a full pipe. When a toggle arrives and no drawer is
 subscribed, the daemon starts `tablet-board` (next to `tablet`, else on
 `PATH`) and holds the show until it subscribes.
 

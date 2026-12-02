@@ -12,7 +12,7 @@ use crate::text::{escape, span};
 pub fn lamp(s: &Snapshot) -> &'static str {
     let any = |ph: Phase| s.profiles.iter().any(|p| p.phase == ph);
     let held = any(Phase::Held);
-    if !s.asks.is_empty() {
+    if s.asks.iter().any(|a| !a.accepted) {
         "asking"
     } else if any(Phase::SignIn) {
         "signin"
@@ -93,11 +93,16 @@ pub fn tooltip(s: &Snapshot) -> String {
     let mut lines = vec![];
     for a in &s.asks {
         lines.push(format!(
-            "{} wants {}: {}",
+            "{} {} {}: {}",
             if a.requester.is_empty() {
                 "an agent"
             } else {
                 &a.requester
+            },
+            if a.accepted {
+                "is waiting for"
+            } else {
+                "wants"
             },
             a.profile,
             if a.reason.is_empty() {

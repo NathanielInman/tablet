@@ -59,7 +59,25 @@ struct Running {
     child: Arc<Mutex<std::process::Child>>,
 }
 
+/// Something for the disk, done by [`keeper`]: the state lock feeds the bar
+/// and is never held for a write.
+enum Keep {
+    History(Entry),
+    Red(Vec<Red>),
+}
+
+/// Writes what is to be kept, in order.
+fn keeper(rx: std::sync::mpsc::Receiver<Keep>) {
+    for k in rx {
+        match k {
+            Keep::History(e) => append_history(&e),
+            Keep::Red(red) => keep_red(&red),
+        }
+    }
+}
+
 pub struct Daemon {
+    keep: std::sync::mpsc::Sender<Keep>,
     state: Mutex<State>,
     cv: Condvar,
     driver: Box<dyn Driver>,
@@ -94,10 +112,14 @@ const SUB_QUEUE: usize = 64;
 struct Sub {
     tx: std::sync::mpsc::SyncSender<String>,
     writer: std::thread::JoinHandle<()>,
+    /// The same connection, to notice that the reader is gone while there
+    /// is nothing to write to it.
+    peer: Option<Stream>,
 }
 
 impl Sub {
     fn new(mut s: Stream) -> Sub {
+        let peer = s.try_clone().ok();
         let (tx, rx) = std::sync::mpsc::sync_channel::<String>(SUB_QUEUE);
         let writer = std::thread::spawn(move || {
             for line in rx {
@@ -106,7 +128,13 @@ impl Sub {
                 }
             }
         });
-        Sub { tx, writer }
+        Sub { tx, writer, peer }
+    }
+
+    fn gone(&self) -> bool {
+        self.peer
+            .as_ref()
+            .is_some_and(tablet_core::transport::hung_up)
     }
 
     fn send(&self, line: &str) -> bool {
@@ -114,7 +142,7 @@ impl Sub {
     }
 
     fn finish(self) {
-        let Sub { tx, writer } = self;
+        let Sub { tx, writer, .. } = self;
         drop(tx);
         let _ = writer.join();
     }
@@ -223,13 +251,26 @@ fn refresh(d: &Shared, st: &mut State) {
         retire(st);
     }
     st.m.set_clock(now() - mono());
-    for e in st.m.refresh(mono()) {
+    let effects = st.m.refresh(mono());
+    carry_out(d, st, effects);
+    let ev = event_line(&Event::Snapshot {
+        snapshot: Box::new(st.m.snap.clone()),
+    });
+    broadcast(&mut st.boards, &ev);
+}
+
+fn carry_out(d: &Shared, st: &mut State, effects: Vec<Effect>) {
+    for e in effects {
         match e {
             Effect::Bar(line) => {
                 broadcast(&mut st.bars, &line);
             }
-            Effect::History(h) => append_history(&h),
-            Effect::Red(red) => keep_red(&red),
+            Effect::History(h) => {
+                let _ = d.keep.send(Keep::History(h));
+            }
+            Effect::Red(red) => {
+                let _ = d.keep.send(Keep::Red(red));
+            }
             Effect::Check(p) => {
                 st.due.insert(p, Instant::now() + FIRST_CHECK);
                 d.cv.notify_all();
@@ -249,10 +290,6 @@ fn refresh(d: &Shared, st: &mut State) {
             }
         }
     }
-    let ev = event_line(&Event::Snapshot {
-        snapshot: Box::new(st.m.snap.clone()),
-    });
-    broadcast(&mut st.boards, &ev);
 }
 
 /// The session with the profile that claims it. Asks the file system, so
@@ -429,6 +466,11 @@ fn watcher(d: Shared) {
     let mut last = clocks();
     loop {
         std::thread::sleep(WATCH_EVERY);
+        {
+            let mut st = d.lock();
+            st.bars.retain(|s| !s.gone());
+            st.boards.retain(|s| !s.gone());
+        }
         let now_clocks = clocks();
         let slept = (now_clocks.0 - last.0) - (now_clocks.1 - last.1);
         last = now_clocks;
@@ -583,7 +625,8 @@ fn examine(d: &Shared) {
     let cfg = d.lock().m.cfg.doctor.clone();
     let found = d.driver.examine(&cfg, now());
     let mut st = d.lock();
-    st.m.set_doctor(found, now());
+    let effect = st.m.set_doctor(found);
+    carry_out(d, &mut st, effect.into_iter().collect());
     refresh(d, &mut st);
 }
 
@@ -1116,36 +1159,52 @@ fn open_signin(d: &Shared, profile: Option<String>) -> Result<String> {
 
 fn answer(d: &Shared, id: u64, yes: bool) -> Result<String> {
     if yes {
-        let profile = d.lock().m.answer(id, true);
-        let Some(p) = profile else {
+        let Some(p) = d.lock().m.accept(id, mono()) else {
             return Err(anyhow!("that request is no longer waiting"));
         };
-        let said = connect(d, Some(p))?;
+        let r = connect(d, Some(p));
         let mut st = d.lock();
+        if let Err(e) = &r {
+            settle(d, &mut st, id, Err(format!("{e:#}")));
+        }
         refresh(d, &mut st);
-        Ok(said)
+        r
     } else {
         let mut st = d.lock();
-        st.m.drop_ask(id);
-        st.resolved.insert(id, Err("you said Not now".into()));
-        d.cv.notify_all();
+        if !settle(d, &mut st, id, Err("you said Not now".into())) {
+            return Err(anyhow!("that request is no longer waiting"));
+        }
         refresh(d, &mut st);
         Ok("declined".into())
     }
 }
 
-/// An agent's request: waits until it settles or times out.
-fn ask(d: &Shared, a: Ask, timeout: Duration) -> Reply {
+/// Settles a request that waits. False when there is none.
+fn settle(d: &Shared, st: &mut State, id: u64, r: Result<(), String>) -> bool {
+    let waiting = st.m.drop_ask(id);
+    if waiting {
+        st.resolved.insert(id, r);
+        d.cv.notify_all();
+    }
+    waiting
+}
+
+/// An agent's request: waits until it settles, times out, or the agent is
+/// gone.
+fn ask(d: &Shared, a: Ask, timeout: Duration, client: &Stream) -> Reply {
     let profile = a.profile.clone();
     let id = {
         let mut st = d.lock();
         if st.m.cfg.profile(&profile).is_none() {
-            return Reply::err(format!("there is no profile `{profile}`"));
+            return Reply::err(no_profile(&st.m.cfg, &profile));
         }
         if st.m.phase(&profile) == Phase::Held {
             return Reply::said(format!("{profile} is connected"));
         }
-        let id = st.m.ask(a);
+        let id = match st.m.ask(a) {
+            Ok(id) => id,
+            Err(e) => return Reply::err(e),
+        };
         refresh(d, &mut st);
         id
     };
@@ -1159,16 +1218,21 @@ fn ask(d: &Shared, a: Ask, timeout: Duration) -> Reply {
             };
         }
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        let gone = tablet_core::transport::hung_up(client);
+        if left.is_zero() || gone {
             st.m.drop_ask(id);
             refresh(d, &mut st);
-            return Reply::err(format!(
-                "nobody answered in {}",
-                tablet_core::text::span(timeout.as_secs_f64())
-            ));
+            return Reply::err(if gone {
+                "the agent stopped waiting".into()
+            } else {
+                format!(
+                    "nobody answered in {}",
+                    tablet_core::text::span(timeout.as_secs_f64())
+                )
+            });
         }
         st =
-            d.cv.wait_timeout(st, left)
+            d.cv.wait_timeout(st, left.min(Duration::from_secs(1)))
                 .map(|(g, _)| g)
                 .unwrap_or_else(|e| e.into_inner().0);
     }
@@ -1287,8 +1351,7 @@ fn handle(d: Shared, stream: Stream, guard: Guard) {
     if !guard.admits(&mut reader) {
         return;
     }
-    for line in reader.lines() {
-        let Ok(line) = line else { return };
+    while let Ok(Some(line)) = tablet_core::transport::read_line(&mut reader) {
         if line.trim().is_empty() {
             continue;
         }
@@ -1417,6 +1480,7 @@ fn handle(d: Shared, stream: Stream, guard: Guard) {
                     ..Default::default()
                 },
                 Duration::from_secs(timeout.clamp(1, 3600)),
+                &writer,
             ),
             Request::Answer { id, connect } => result(answer(&d, id, connect)),
             Request::Doctor => {
@@ -1485,7 +1549,10 @@ pub fn run() -> Result<i32> {
     if let Some(e) = &cfg_error {
         eprintln!("tablet: {e}");
     }
+    let (keep, kept) = std::sync::mpsc::channel();
+    std::thread::spawn(move || keeper(kept));
     let d: Shared = Arc::new(Daemon {
+        keep,
         state: Mutex::new(State {
             m: Model::new(cfg, cfg_error, load_history(), load_red()),
             boards: vec![],

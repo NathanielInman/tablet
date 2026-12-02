@@ -869,21 +869,41 @@ fn need(args: &[String]) -> Result<i32> {
         None => default_name()?,
     };
     ensure_daemon()?;
-    let held = snapshot()
-        .and_then(|s| s.profile(&profile).map(|p| p.phase == Phase::Held))
-        .unwrap_or(false);
-    if !held {
-        eprintln!("tablet: {profile} is not connected; asking on the bar (the lamp is amber)");
-        let r = tablet_core::protocol::request_patient(&Request::Ask {
-            profile: profile.clone(),
-            reason: n.reason.clone(),
-            command: n.command.join(" "),
-            cwd: std::env::current_dir()
-                .map(|d| d.display().to_string())
-                .unwrap_or_default(),
-            requester: requester(),
-            timeout: n.timeout,
-        })?;
+    let Some(snap) = snapshot() else {
+        eprintln!("tablet: the daemon did not answer, so the command did not run");
+        return Ok(VPN_DOWN);
+    };
+    let Some(view) = snap.profile(&profile) else {
+        return Err(anyhow!(unknown_profile(&snap, &profile)));
+    };
+    if view.phase != Phase::Held {
+        eprintln!(
+            "tablet: {profile} is {}; asking on the bar (the lamp is amber)",
+            view.phase.label()
+        );
+        let timeout = n.timeout.clamp(1, 3600);
+        let asked = tablet_core::protocol::request_for(
+            &Request::Ask {
+                profile: profile.clone(),
+                reason: n.reason.clone(),
+                command: n.command.join(" "),
+                cwd: std::env::current_dir()
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_default(),
+                requester: requester(),
+                timeout,
+            },
+            Duration::from_secs(timeout + 10),
+        );
+        let r = match asked {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!(
+                    "tablet: the daemon went away while asking ({e:#}), so the command did not run"
+                );
+                return Ok(VPN_DOWN);
+            }
+        };
         if let Some(e) = r.error {
             eprintln!(
                 "tablet: {profile} is not connected ({e}). The command needs the VPN, so it did not run."
@@ -897,6 +917,25 @@ fn need(args: &[String]) -> Result<i32> {
     }
     let err = exec(std::process::Command::new(&n.command[0]).args(&n.command[1..]));
     Err(anyhow!("cannot run {}: {err}", n.command[0]))
+}
+
+/// Which profiles there are, for someone who named another.
+fn unknown_profile(s: &Snapshot, name: &str) -> String {
+    if let Some(e) = &s.config_error {
+        return format!("there is no profile `{name}`, and the config is broken: {e}");
+    }
+    let names: Vec<&str> = s.profiles.iter().map(|p| p.name.as_str()).collect();
+    if names.is_empty() {
+        format!(
+            "there is no profile `{name}`; {} has none",
+            paths::tilde(&paths::config_file())
+        )
+    } else {
+        format!(
+            "there is no profile `{name}`; there is {}",
+            names.join(", ")
+        )
+    }
 }
 
 fn history(count: usize) -> Result<i32> {

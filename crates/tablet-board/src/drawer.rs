@@ -569,7 +569,7 @@ impl Drawer {
             .snap
             .borrow()
             .as_ref()
-            .and_then(|s| s.asks.first().map(|a| a.id));
+            .and_then(|s| s.asks.iter().find(|a| !a.accepted).map(|a| a.id));
         match key {
             gdk::Key::Escape => self.hide(),
             gdk::Key::Return | gdk::Key::KP_Enter => {
@@ -782,11 +782,22 @@ impl Drawer {
 
     fn render_ask(self: &Rc<Self>, s: &Snapshot) {
         clear(&self.ask);
-        let Some(a) = s.asks.first() else {
-            self.ask.set_visible(false);
+        self.ask.set_visible(!s.asks.is_empty());
+        for a in s.asks.iter().filter(|a| a.accepted) {
+            let who = if a.requester.is_empty() {
+                "an agent"
+            } else {
+                &a.requester
+            };
+            self.ask.append(&wrapped(
+                &format!("{who} is waiting for {}", a.profile),
+                &["dim"],
+            ));
+        }
+        let waiting: Vec<_> = s.asks.iter().filter(|a| !a.accepted).collect();
+        let Some(a) = waiting.first() else {
             return;
         };
-        self.ask.set_visible(true);
         let c = card(&["ask"]);
         let row = heading("AGENT ASKING", "");
         let elapsed = label("", &["t-label"]);
@@ -829,8 +840,8 @@ impl Drawer {
         ));
         btns.append(&self.button("Not now", false, Request::Answer { id, connect: false }));
         c.append(&btns);
-        if s.asks.len() > 1 {
-            c.append(&label(&format!("and {} more", s.asks.len() - 1), &["dim"]));
+        if waiting.len() > 1 {
+            c.append(&label(&format!("and {} more", waiting.len() - 1), &["dim"]));
         }
         self.ask.append(&c);
     }

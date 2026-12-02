@@ -119,8 +119,10 @@ pub struct Ask {
     pub requester: String,
     /// Unix seconds.
     pub at: f64,
-    /// You said Connect.
+    /// You said Connect; it waits for the tunnel now, not for you.
     pub accepted: bool,
+    /// When, in Unix seconds.
+    pub accepted_at: f64,
 }
 
 /// A profile that went red, remembered across a daemon's restart: red
