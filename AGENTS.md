@@ -65,6 +65,20 @@ Point a dev build away from an installed Tablet with `TABLET_RUNTIME_DIR`
 (keep it short: socket paths have a length limit), `TABLET_STATE_DIR` and
 `TABLET_CONFIG_DIR`.
 
+Set `XDG_RUNTIME_DIR` on `dbus-run-session` itself, never inside it:
+
+```sh
+rt=$(mktemp -d /tmp/tb.XXXXXX)
+env XDG_RUNTIME_DIR="$rt" dbus-run-session -- bash test.sh
+```
+
+The bus hands its own environment to the services it starts, and the drawer
+makes it start xdg-document-portal. Exported inside the script, the variable
+comes too late: that portal mounts over the desktop's `/run/user/<uid>/doc`
+and `xdg-document-portal.service` fails. If that happens,
+`systemctl --user start xdg-document-portal` brings it back. `tools/e2e.sh`
+never runs the drawer, so it doesn't need this.
+
 ## Privacy
 
 The repo is public; VPNs are not.
