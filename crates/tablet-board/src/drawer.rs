@@ -49,6 +49,17 @@ enum Tab {
 impl Tab {
     const ALL: [Tab; 4] = [Tab::Now, Tab::Checks, Tab::Doctor, Tab::History];
 
+    /// As `tablet toggle --tab` spells it.
+    fn named(name: &str) -> Option<Tab> {
+        match name {
+            "now" => Some(Tab::Now),
+            "checks" => Some(Tab::Checks),
+            "doctor" => Some(Tab::Doctor),
+            "history" => Some(Tab::History),
+            _ => None,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Tab::Now => "Now",
@@ -427,12 +438,12 @@ impl Drawer {
                     self.render();
                 }
             }
-            Msg::Event(Event::Show { anchor }) => self.show(anchor),
-            Msg::Event(Event::Toggle { anchor }) => {
+            Msg::Event(Event::Show { anchor, tab }) => self.show(anchor, tab),
+            Msg::Event(Event::Toggle { anchor, tab }) => {
                 if self.visible.get() {
                     self.hide();
                 } else {
-                    self.show(anchor);
+                    self.show(anchor, tab);
                 }
             }
             Msg::Event(Event::Hide) => self.hide(),
@@ -466,14 +477,7 @@ impl Drawer {
         app: gtk::Application,
     ) {
         *self.snap.borrow_mut() = snap;
-        self.show(None);
-        let tab = match tab.as_deref() {
-            Some("checks") => Tab::Checks,
-            Some("doctor") => Tab::Doctor,
-            Some("history") => Tab::History,
-            _ => Tab::Now,
-        };
-        self.set_tab(tab);
+        self.show(None, Some(tab.unwrap_or_else(|| "now".into())));
         // Holds the drawer: nothing else does in this mode.
         let d = self.clone();
         glib::timeout_add_local_once(Duration::from_millis(1200), move || {
@@ -561,10 +565,16 @@ impl Drawer {
             .and_then(|s| s.asks.first().map(|a| a.id));
         match key {
             gdk::Key::Escape => self.hide(),
-            gdk::Key::Return | gdk::Key::KP_Enter => match ask {
-                Some(id) => self.send(Request::Answer { id, connect: true }),
-                None => self.send(Request::Flip),
-            },
+            gdk::Key::Return | gdk::Key::KP_Enter => {
+                let primary = self
+                    .snap
+                    .borrow()
+                    .as_ref()
+                    .and_then(tablet_core::view::primary);
+                if let Some(a) = primary {
+                    self.send(a.request);
+                }
+            }
             gdk::Key::n if ask.is_some() => {
                 if let Some(id) = ask {
                     self.send(Request::Answer { id, connect: false });
@@ -605,7 +615,7 @@ impl Drawer {
         }
     }
 
-    fn show(self: &Rc<Self>, anchor: Option<Anchor>) {
+    fn show(self: &Rc<Self>, anchor: Option<Anchor>, tab: Option<String>) {
         if let Some(name) = anchor.as_ref().and_then(|a| a.monitor.clone())
             && let Some(m) = find_monitor(&name)
         {
@@ -613,8 +623,9 @@ impl Drawer {
         }
         self.stage.set_anchor(anchor);
         let was_visible = self.visible.replace(true);
-        // Open on what needs you: openvpn3's health when it is broken,
-        // else Now.
+        // Open on the tab that was asked for, else on what needs you:
+        // openvpn3's health when it is broken, else Now.
+        let asked = tab.as_deref().and_then(Tab::named);
         if !was_visible {
             bar_anchor::drawers::opened("tablet");
             let broken = self
@@ -622,7 +633,8 @@ impl Drawer {
                 .borrow()
                 .as_ref()
                 .is_some_and(|s| s.lamp == "broken");
-            self.tab.set(if broken { Tab::Doctor } else { Tab::Now });
+            self.tab
+                .set(asked.unwrap_or(if broken { Tab::Doctor } else { Tab::Now }));
             self.built.borrow_mut().clear();
             self.graphs.borrow_mut().clear();
         }

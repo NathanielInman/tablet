@@ -14,7 +14,6 @@ _tablet() {
         'connect:start a session (no profile: the default one)'
         'disconnect:end a profile'"'"'s session, or every session'
         'reconnect:end the session and start a new one'
-        'flip:what a click on the lamp does'
         'ack:dismiss a dropped or failed profile'
         'signin:open the waiting sign-in page again'
         'check:check now: probes, DNS and traffic'
@@ -40,7 +39,7 @@ _tablet() {
         connect|reconnect|ack|signin|check) _tablet_profiles ;;
         disconnect) _arguments '--all[every session]' '1:profile:_tablet_profiles' ;;
         need) _arguments '--reason[why the agent needs it]:text' '--timeout[seconds to wait for you]:seconds' '1:profile:_tablet_profiles' ;;
-        toggle|show) _arguments '--center[open centered]' ;;
+        toggle|show) _arguments '--tab[the tab to open on]:tab:(now checks doctor history)' '--center[open centered]' ;;
         status) _arguments '--json[print the snapshot as JSON]' ;;
         history) _arguments '--count[how many entries]:count' ;;
         doctor) _arguments '--repair[run doctor.repair]' ;;

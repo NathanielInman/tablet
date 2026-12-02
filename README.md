@@ -86,8 +86,9 @@ the resolvers and domains on the tunnel's link, and openvpn3's counters
 **Doctor** is openvpn3's health and the setup. **History** is what happened,
 newest first, kept in `~/.local/state/tablet/history.jsonl`.
 
-<kbd>Enter</kbd> does what a click on the lamp does (or accepts a waiting
-request), <kbd>r</kbd> reconnects, <kbd>k</kbd> checks now,
+<kbd>Enter</kbd> presses the panel's primary button when there is one (accept
+a waiting request, connect, reconnect what is in trouble, open a sign-in
+page) and never ends a tunnel that works, <kbd>r</kbd> reconnects, <kbd>k</kbd> checks now,
 <kbd>1</kbd> to <kbd>4</kbd> switch tabs, and <kbd>Esc</kbd> or a click
 outside closes it.
 
@@ -136,16 +137,15 @@ your session instead, copy
 "custom/tablet": {
   "exec": "~/.local/bin/tablet bar",
   "return-type": "json",
-  "on-click": "~/.local/bin/tablet flip",
-  "on-click-right": "~/.local/bin/tablet toggle",
+  "on-click": "~/.local/bin/tablet toggle",
+  "on-click-right": "~/.local/bin/tablet toggle --tab checks",
   "on-click-middle": "~/.local/bin/tablet check"
 }
 ```
 
-A click connects your default profile when it is off and disconnects it
-when it is held, reconnects one that is stale, failed or dropped, opens a
-waiting sign-in page, or accepts a waiting agent request. A right-click
-opens the drawer and a middle-click checks now. The module's classes are the
+A click opens the drawer, which has the buttons that fit the state; the
+click itself never connects or disconnects anything. A right-click opens it
+on the Checks tab and a middle-click checks now. The module's classes are the
 lamp's state: `off`, `held`, `degraded` (held, but the DNS is missing
 something), `connecting`, `signin`, `asking`, `stale`, `failed`, `dropped`,
 `broken` (openvpn3 cannot start) and `offline` (no daemon), plus `pulse`
@@ -234,7 +234,6 @@ and the reason it gave.
 tablet connect [profile]          start a session (no profile: the default one)
 tablet disconnect [profile|--all] end a profile's session, or every session
 tablet reconnect [profile]        end the session and start a new one
-tablet flip                       what a click on the lamp does
 tablet ack [profile]              dismiss a dropped or failed profile
 tablet signin [profile]           open the waiting sign-in page again
 tablet check [profile]            check now
@@ -243,7 +242,7 @@ tablet need [profile] [--reason <text>] [--timeout <secs>] -- <command>...
 tablet status [--json]            every profile and session
 tablet history [--count <n>]      what happened, newest first
 tablet doctor [--repair]          check openvpn3, the config and the bar
-tablet toggle | show | hide       the drawer
+tablet toggle | show | hide       the drawer (--tab checks opens it there)
 tablet bar                        the waybar module
 tablet daemon | restart
 ```

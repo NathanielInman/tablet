@@ -5,13 +5,12 @@ function __tablet_profiles
     string match -r -g '^\s*name\s*=\s*"([^"]*)"' < $dir/config.toml 2>/dev/null
 end
 
-set -l commands connect disconnect reconnect flip ack signin check why need status history doctor toggle show hide bar daemon restart help
+set -l commands connect disconnect reconnect ack signin check why need status history doctor toggle show hide bar daemon restart help
 complete -c tablet -f
 complete -c tablet -n "not __fish_seen_subcommand_from $commands" -l version -d 'print the version'
 complete -c tablet -n "not __fish_seen_subcommand_from $commands" -a connect -d 'start a session (no profile: the default one)'
 complete -c tablet -n "not __fish_seen_subcommand_from $commands" -a disconnect -d "end a profile's session, or every session"
 complete -c tablet -n "not __fish_seen_subcommand_from $commands" -a reconnect -d 'end the session and start a new one'
-complete -c tablet -n "not __fish_seen_subcommand_from $commands" -a flip -d 'what a click on the lamp does'
 complete -c tablet -n "not __fish_seen_subcommand_from $commands" -a ack -d 'dismiss a dropped or failed profile'
 complete -c tablet -n "not __fish_seen_subcommand_from $commands" -a signin -d 'open the waiting sign-in page again'
 complete -c tablet -n "not __fish_seen_subcommand_from $commands" -a check -d 'check now: probes, DNS and traffic'
@@ -32,6 +31,7 @@ complete -c tablet -n "__fish_seen_subcommand_from disconnect" -a "(__tablet_pro
 complete -c tablet -n "__fish_seen_subcommand_from disconnect" -l all -d 'every session'
 complete -c tablet -n "__fish_seen_subcommand_from need" -l reason -r -d 'why the agent needs it'
 complete -c tablet -n "__fish_seen_subcommand_from need" -l timeout -r -d 'seconds to wait for you'
+complete -c tablet -n "__fish_seen_subcommand_from toggle show" -l tab -r -f -a "now checks doctor history" -d 'the tab to open on'
 complete -c tablet -n "__fish_seen_subcommand_from toggle show" -l center -d 'open centered'
 complete -c tablet -n "__fish_seen_subcommand_from status" -l json -d 'print the snapshot as JSON'
 complete -c tablet -n "__fish_seen_subcommand_from history" -l count -r -d 'how many entries'

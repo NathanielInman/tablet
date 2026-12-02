@@ -161,9 +161,7 @@ pub fn tooltip(s: &Snapshot) -> String {
     if s.profiles.is_empty() && s.others.is_empty() {
         lines.push("No profiles yet: add one to ~/.config/tablet/config.toml".into());
     }
-    lines.push(
-        "Click connects or disconnects, right-click opens the drawer, middle-click checks".into(),
-    );
+    lines.push("Click opens the drawer, middle-click checks".into());
     lines.join("\n")
 }
 

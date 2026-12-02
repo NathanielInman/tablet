@@ -849,44 +849,6 @@ fn open_signin(d: &Shared, profile: Option<String>) -> Result<String> {
     Ok(format!("opened {name}'s sign-in page"))
 }
 
-/// The lamp's click.
-fn flip(d: &Shared) -> Result<String> {
-    let (ask, signin, default, phase, others) = {
-        let st = d.lock();
-        let s = &st.m.snap;
-        let default = st.m.cfg.default_profile().map(|p| p.name.clone());
-        let phase = default.as_deref().map(|n| st.m.phase(n));
-        (
-            s.asks.first().map(|a| a.id),
-            s.profiles
-                .iter()
-                .find(|p| p.phase == Phase::SignIn)
-                .map(|p| p.name.clone()),
-            default,
-            phase,
-            !s.others.is_empty(),
-        )
-    };
-    if let Some(id) = ask {
-        return answer(d, id, true);
-    }
-    if let Some(p) = signin {
-        return open_signin(d, Some(p));
-    }
-    match (default, phase) {
-        (Some(n), Some(Phase::Off)) => connect(d, Some(n)),
-        (Some(n), Some(Phase::Held | Phase::Starting | Phase::Reconnecting)) => {
-            disconnect(d, Some(n))
-        }
-        (Some(n), Some(_)) => reconnect(d, Some(n)),
-        _ if others => disconnect(d, None),
-        _ => Err(anyhow!(
-            "no profiles yet: add a [[profile]] to {}",
-            paths::tilde(&paths::config_file())
-        )),
-    }
-}
-
 fn answer(d: &Shared, id: u64, yes: bool) -> Result<String> {
     if yes {
         let profile = d.lock().m.answer(id, true);
@@ -1021,7 +983,7 @@ fn to_board(st: &mut State, ev: Event) {
         return;
     }
     let show = match ev {
-        Event::Toggle { anchor } | Event::Show { anchor } => Event::Show { anchor },
+        Event::Toggle { anchor, tab } | Event::Show { anchor, tab } => Event::Show { anchor, tab },
         other => other,
     };
     if matches!(show, Event::Hide) {
@@ -1116,12 +1078,12 @@ fn handle(d: Shared, stream: Stream, guard: Guard) {
                 }
                 return;
             }
-            Request::Toggle { anchor } => {
-                to_board(&mut d.lock(), Event::Toggle { anchor });
+            Request::Toggle { anchor, tab } => {
+                to_board(&mut d.lock(), Event::Toggle { anchor, tab });
                 Reply::ok()
             }
-            Request::Show { anchor } => {
-                to_board(&mut d.lock(), Event::Show { anchor });
+            Request::Show { anchor, tab } => {
+                to_board(&mut d.lock(), Event::Show { anchor, tab });
                 Reply::ok()
             }
             Request::Hide => {
@@ -1134,7 +1096,6 @@ fn handle(d: Shared, stream: Stream, guard: Guard) {
             Request::Connect { profile } => result(connect(&d, profile)),
             Request::Disconnect { profile } => result(disconnect(&d, profile)),
             Request::Reconnect { profile } => result(reconnect(&d, profile)),
-            Request::Flip => result(flip(&d)),
             Request::Ack { profile } => result(ack(&d, profile)),
             Request::OpenSignIn { profile } => result(open_signin(&d, profile)),
             Request::Check { profile } => {

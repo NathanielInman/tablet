@@ -22,7 +22,6 @@ Usage:
   tablet connect [profile]          start a session (no profile: the default one)
   tablet disconnect [profile|--all]  end a profile's session, or every session
   tablet reconnect [profile]        end the session and start a new one
-  tablet flip                       what a click on the lamp does
   tablet ack [profile]              dismiss a dropped or failed profile
   tablet signin [profile]           open the waiting sign-in page again
   tablet check [profile]            check now: probes, DNS and traffic (exit 75
@@ -36,8 +35,12 @@ Usage:
   tablet status [--json]            every profile and session
   tablet history [--count <n>]      what happened, newest first
   tablet doctor [--repair]          check openvpn3, the config and the bar
-  tablet toggle [--center]          open or close the drawer from the clicked icon
-  tablet show [--center] | hide     open or close the drawer
+  tablet toggle [--tab <name>] [--center]
+                                    open or close the drawer from the clicked icon
+                                    (a tab: now, checks, doctor or history)
+  tablet show [--tab <name>] [--center]
+                                    open the drawer
+  tablet hide                       close the drawer
   tablet help [command]             this, or one command's part of it
   tablet bar                        the waybar module (prints JSON lines)
   tablet daemon                     run the daemon in the foreground
@@ -86,13 +89,17 @@ const SPECS: &[Spec] = &[
     spec(&["daemon"], 0),
     spec(&["restart"], 0),
     spec(&["bar"], 0),
-    with_flags(spec(&["toggle"], 0), &["--center"]),
-    with_flags(spec(&["show"], 0), &["--center"]),
+    // `flip` was the lamp's click until it acted on its own; a bar that
+    // still runs it opens the drawer.
+    with_valued(
+        with_flags(spec(&["toggle", "flip"], 0), &["--center"]),
+        &["--tab"],
+    ),
+    with_valued(with_flags(spec(&["show"], 0), &["--center"]), &["--tab"]),
     spec(&["hide"], 0),
     spec(&["connect", "up"], 1),
     with_flags(spec(&["disconnect", "down"], 1), &["--all"]),
     spec(&["reconnect"], 1),
-    spec(&["flip"], 0),
     spec(&["ack", "dismiss"], 1),
     spec(&["signin", "sign-in"], 1),
     spec(&["check"], 1),
@@ -101,6 +108,9 @@ const SPECS: &[Spec] = &[
     with_valued(spec(&["history"], 0), &["--count", "-n"]),
     with_flags(spec(&["doctor"], 0), &["--repair"]),
 ];
+
+/// The drawer's tabs, for `--tab`.
+const TABS: [&str; 4] = ["now", "checks", "doctor", "history"];
 
 /// A command line, checked against its [`Spec`].
 #[derive(Debug, Default, PartialEq)]
@@ -228,7 +238,13 @@ pub fn run(args: &[String]) -> Result<i32> {
         "daemon" => crate::daemon::run(),
         "restart" => restart(),
         "bar" => bar(),
-        "toggle" | "show" => open(name == "toggle", &a),
+        "toggle" | "show" => match a.value("--tab") {
+            Some(t) if !TABS.contains(&t) => Ok(misused(
+                name,
+                &format!("there is no tab `{t}`; there are {}", TABS.join(", ")),
+            )),
+            _ => open(name == "toggle", &a),
+        },
         "hide" => {
             if tablet_core::transport::daemon_alive() {
                 send(&Request::Hide)?;
@@ -247,7 +263,6 @@ pub fn run(args: &[String]) -> Result<i32> {
             },
         }),
         "reconnect" => self::command(Request::Reconnect { profile }),
-        "flip" => self::command(Request::Flip),
         "ack" => self::command(Request::Ack { profile }),
         "signin" => self::command(Request::OpenSignIn { profile }),
         "check" => check(profile),
@@ -388,10 +403,11 @@ fn open(toggle: bool, args: &Args) -> Result<i32> {
         .hint();
     let anchor = bar_anchor::anchor(&cfg.bar.namespace, hint, args.flag("--center"));
     ensure_daemon()?;
+    let tab = args.value("--tab").map(String::from);
     send(&if toggle {
-        Request::Toggle { anchor }
+        Request::Toggle { anchor, tab }
     } else {
-        Request::Show { anchor }
+        Request::Show { anchor, tab }
     })?;
     Ok(0)
 }

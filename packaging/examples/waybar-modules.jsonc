@@ -3,8 +3,8 @@
 "custom/tablet": {
   "exec": "~/.local/bin/tablet bar",
   "return-type": "json",
-  "on-click": "~/.local/bin/tablet flip",
-  "on-click-right": "~/.local/bin/tablet toggle",
+  "on-click": "~/.local/bin/tablet toggle",
+  "on-click-right": "~/.local/bin/tablet toggle --tab checks",
   "on-click-middle": "~/.local/bin/tablet check",
   "tooltip": true
 }

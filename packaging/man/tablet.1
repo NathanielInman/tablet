@@ -28,7 +28,7 @@ before you click it.
 .PP
 One binary is the daemon, the waybar module and the command line.
 Commands start the daemon when it is not running.
-Right\-clicking the module opens a drawer
+Clicking the module opens a drawer
 .RB ( tablet\-board ).
 .SH COMMANDS
 .TP
@@ -42,11 +42,6 @@ End the profile's sessions, or every session Tablet sees with
 .TP
 .BI reconnect " \fR[\fPprofile\fR]\fP"
 End the profile's session and start a new one.
-.TP
-.B flip
-What a left click on the lamp does: accept a waiting agent request, open a
-waiting sign\-in page, connect the default profile when it is off,
-disconnect it when it is held or connecting, reconnect it otherwise.
 .TP
 .BI ack " \fR[\fPprofile\fR]\fP"
 Dismiss a dropped or failed profile; a failed session that lingers is
@@ -94,12 +89,18 @@ With
 run
 .BR doctor.repair .
 .TP
-.BR toggle " [" \-\-center ]
+.BI toggle " \fR[\fP\-\-tab name\fR] [\fP\-\-center\fR]\fP"
 Open or close the drawer from the clicked icon (for
-.BR on\-click\-right ).
+.BR on\-click ),
+on a tab:
+.BR now ", " checks ", " doctor " or " history .
+Without one it opens on what needs you.
 .TP
-.BR show " [" \-\-center "], " hide
-Open or close the drawer.
+.BI show " \fR[\fP\-\-tab name\fR] [\fP\-\-center\fR]\fP"
+Open the drawer.
+.TP
+.B hide
+Close the drawer.
 .TP
 .B bar
 The waybar module: prints a JSON line whenever the lamp changes.
@@ -123,8 +124,8 @@ Print the version.
 "custom/tablet": {
   "exec": "tablet bar",
   "return-type": "json",
-  "on-click": "tablet flip",
-  "on-click-right": "tablet toggle",
+  "on-click": "tablet toggle",
+  "on-click-right": "tablet toggle --tab checks",
   "on-click-middle": "tablet check"
 }
 .fi

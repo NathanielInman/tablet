@@ -15,6 +15,7 @@ pub mod route;
 pub mod state;
 pub mod text;
 pub mod transport;
+pub mod view;
 pub mod waybar;
 
 pub use bar_anchor::{Anchor, Edge};

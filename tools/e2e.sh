@@ -211,12 +211,12 @@ set +e; "$tablet" need work --reason "e2e" --timeout 1 -- true 2> "$root/need.er
 [[ $code == 75 ]] || fail "an unanswered need should exit 75, not $code ($(cat "$root/need.err"))"
 passed=$((passed + 1)); echo "ok   an unanswered need exits 75 without running the command"
 
-# An agent asks and the click on the lamp says yes.
+# An agent asks and Connect in the drawer says yes.
 "$tablet" need work --reason "e2e" --timeout 20 -- touch "$root/ran" 2> "$root/need.err" &
 needpid=$!
 expect "the request lights the lamp" '[[ $(lamp) == asking ]]'
 expect "the request is in the snapshot" '[[ $("$tablet" status --json | jq -r ".asks[0].reason") == e2e ]]'
-run flip
+ask_daemon "{\"cmd\":\"answer\",\"id\":$("$tablet" status --json | jq ".asks[0].id"),\"connect\":true}" > /dev/null
 wait $needpid || fail "need exited $? after the request was accepted ($(cat "$root/need.err"))"
 expect "the command ran once the profile was held" '[[ -e $root/ran && $(phase) == held ]]'
 expect "need with the profile held runs at once" '"$tablet" need work -- true'

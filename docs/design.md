@@ -1,7 +1,7 @@
 # Tablet design
 
 Tablet is a VPN lamp for a Wayland bar, around openvpn3-linux. The bar shows
-one lamp for every profile; right-clicking it opens a drawer with each
+one lamp for every profile; clicking it opens a drawer with each
 profile's state, its checks, openvpn3's health and what happened. This
 document is the reference for how it works and why. The README is the tour;
 this is the spec.
@@ -272,12 +272,19 @@ broken, and the clicks. Text and tooltip are escaped for Pango markup.
 
 ## Clicks
 
-`flip` (left click) answers the first waiting request with Connect, else
-opens a waiting sign-in page, else acts on the default profile: connect
-when `off`; disconnect when `held`, `starting` or `reconnecting`; reconnect
-when `stale`, `failed` or `dropped`. With no profiles it disconnects
-sessions without one. `toggle` (right click) opens the drawer; `check`
-(middle click) checks every connected profile.
+A click opens the drawer (`toggle`) and does nothing else, as with every
+other app in the bar: what a click should do about a VPN depends on its
+state, and a lamp over several profiles can only guess which one is meant.
+A right click opens it on Checks (`toggle --tab checks`) and a middle click
+checks every connected profile (`check`). `tablet flip`, which acted on the
+click until 0.1, opens the drawer too, so an old bar config is harmless.
+
+The drawer has one primary action (`view::primary`): accept the first
+waiting request, else what fits the profile the lamp is about
+(`view::subject`: the one in the most trouble, else a held one, else the
+default). That is Connect when `off`, Reconnect when `stale`, `failed` or
+`dropped`, and Open sign-in while a page waits. It never ends a tunnel that
+works or cancels what you started.
 
 ## Agents
 
@@ -339,14 +346,13 @@ request. Shapes follow Roundhouse's, Switchyard's and Tannoy's.
 {"cmd":"snapshot"}
 {"cmd":"subscribe","kind":"bar"}
 {"cmd":"subscribe","kind":"board"}
-{"cmd":"toggle","anchor":{"monitor":"DP-2","edge":"bottom","x":2310,"y":1417,"width":2560,"height":1440,"reserved":[0,0,0,40],"center":false}}
+{"cmd":"toggle","tab":"checks","anchor":{"monitor":"DP-2","edge":"bottom","x":2310,"y":1417,"width":2560,"height":1440,"reserved":[0,0,0,40],"center":false}}
 {"cmd":"show","anchor":null}
 {"cmd":"hide"}
 {"cmd":"board_visible","visible":true}
 {"cmd":"connect","profile":"work"}
 {"cmd":"disconnect","profile":null}
 {"cmd":"reconnect","profile":null}
-{"cmd":"flip"}
 {"cmd":"check","profile":null}
 {"cmd":"ack","profile":"work"}
 {"cmd":"open_sign_in","profile":null}
@@ -384,7 +390,7 @@ running) and `config_error`. Times are Unix seconds.
 |---|---|---|
 | `profile[].name` | required | A short name without spaces |
 | `profile[].ovpn` | required | The `.ovpn` file for `session-start --config` |
-| `profile[].default` | `false` | What a click connects; else the first profile |
+| `profile[].default` | `false` | The profile commands mean when none is named; else the first |
 | `profile[].dns` | `[]` | Resolvers the tunnel's link should have (IP addresses) |
 | `profile[].zones` | `[]` | Domains that resolve through the tunnel; also what `why` matches |
 | `profile[].apply_dns` | `false` | Set `dns` and `zones` on the link when they are missing |
@@ -423,7 +429,7 @@ its directory).
 
 | Key | Action |
 |---|---|
-| <kbd>Enter</kbd> | Accept the waiting request, else what a click on the lamp does |
+| <kbd>Enter</kbd> | The panel's primary action, when there is one |
 | <kbd>n</kbd> | Not now, for the waiting request |
 | <kbd>r</kbd> | Reconnect the default profile |
 | <kbd>k</kbd> | Check now |

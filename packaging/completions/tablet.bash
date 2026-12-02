@@ -6,7 +6,7 @@ _tablet_profiles() {
 
 _tablet() {
     local cur=${COMP_WORDS[COMP_CWORD]}
-    local commands="connect disconnect reconnect flip ack signin check why need status history doctor toggle show hide bar daemon restart help --version"
+    local commands="connect disconnect reconnect ack signin check why need status history doctor toggle show hide bar daemon restart help --version"
     if [[ $COMP_CWORD -eq 1 ]]; then
         COMPREPLY=($(compgen -W "$commands" -- "$cur"))
         return
@@ -15,7 +15,7 @@ _tablet() {
         connect | reconnect | ack | signin | check) COMPREPLY=($(compgen -W "$(_tablet_profiles)" -- "$cur")) ;;
         disconnect) COMPREPLY=($(compgen -W "--all $(_tablet_profiles)" -- "$cur")) ;;
         need) COMPREPLY=($(compgen -W "--reason --timeout -- $(_tablet_profiles)" -- "$cur")) ;;
-        toggle | show) COMPREPLY=($(compgen -W "--center" -- "$cur")) ;;
+        toggle | show) COMPREPLY=($(compgen -W "--tab --center now checks doctor history" -- "$cur")) ;;
         status) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
         history) COMPREPLY=($(compgen -W "--count" -- "$cur")) ;;
         doctor) COMPREPLY=($(compgen -W "--repair" -- "$cur")) ;;

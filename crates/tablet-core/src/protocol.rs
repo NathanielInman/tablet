@@ -30,10 +30,16 @@ pub enum Request {
     Toggle {
         #[serde(default)]
         anchor: Option<Anchor>,
+        /// The tab to open on (`now`, `checks`, `doctor`, `history`); left
+        /// out, the one that fits the lamp.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
     },
     Show {
         #[serde(default)]
         anchor: Option<Anchor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
     },
     Hide,
     /// The drawer reports whether it is on screen.
@@ -55,10 +61,6 @@ pub enum Request {
         #[serde(default)]
         profile: Option<String>,
     },
-    /// The lamp's click: connect when off, disconnect when held, reconnect
-    /// when stale, failed or dropped, open the sign-in page while one is
-    /// waiting, accept a waiting request.
-    Flip,
     /// Checks a profile now (`null`: every connected profile) and replies
     /// once the checks are done, with the snapshot.
     Check {
@@ -162,10 +164,14 @@ pub enum Event {
     Show {
         #[serde(default)]
         anchor: Option<Anchor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
     },
     Toggle {
         #[serde(default)]
         anchor: Option<Anchor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
     },
     Hide,
     /// The daemon is going away for good (a restart or an upgrade): the
@@ -240,20 +246,32 @@ mod tests {
     #[test]
     fn request_shapes() {
         let r: Request = serde_json::from_str(r#"{"cmd":"toggle"}"#).unwrap();
-        assert_eq!(r, Request::Toggle { anchor: None });
+        assert_eq!(
+            r,
+            Request::Toggle {
+                anchor: None,
+                tab: None
+            }
+        );
         let s = serde_json::to_string(&Request::Subscribe { kind: SubKind::Bar }).unwrap();
         assert_eq!(s, r#"{"cmd":"subscribe","kind":"bar"}"#);
         let r: Request = serde_json::from_str(r#"{"cmd":"connect"}"#).unwrap();
         assert_eq!(r, Request::Connect { profile: None });
-        let s = serde_json::to_string(&Request::Flip).unwrap();
-        assert_eq!(s, r#"{"cmd":"flip"}"#);
+        // The lamp's click only opens the drawer; nothing acts by guessing.
+        assert!(serde_json::from_str::<Request>(r#"{"cmd":"flip"}"#).is_err());
         let r: Request = serde_json::from_str(r#"{"cmd":"ask","profile":"work"}"#).unwrap();
         assert!(matches!(r, Request::Ask { timeout: 300, .. }));
         let r: Request = serde_json::from_str(
             r#"{"cmd":"show","anchor":{"monitor":"DP-2","edge":"bottom","x":2310,"y":1428,"width":2560,"height":1440,"reserved":[0,0,0,24],"center":false}}"#,
         )
         .unwrap();
-        assert!(matches!(r, Request::Show { anchor: Some(_) }));
+        assert!(matches!(
+            r,
+            Request::Show {
+                anchor: Some(_),
+                ..
+            }
+        ));
     }
 
     #[test]
