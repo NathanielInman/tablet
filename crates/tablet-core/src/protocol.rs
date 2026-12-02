@@ -186,8 +186,7 @@ pub struct BarLine {
 
 /// Sends one request and reads one reply, waiting at most `timeout`.
 pub fn request_within(req: &Request, timeout: Duration) -> Result<Reply> {
-    let path = crate::paths::socket_path();
-    exchange(crate::transport::connect_to(&path, Some(timeout))?, req)
+    exchange(crate::transport::connect_with(Some(timeout))?, req)
 }
 
 /// Sends one request and reads one reply, with the friendly error when the

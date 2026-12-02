@@ -31,6 +31,8 @@ pub struct Doctor {
     pub outdated: Vec<String>,
     /// No openvpn3 binary was found where the config says to look.
     pub not_installed: bool,
+    /// Tablet cannot drive a VPN client on this platform yet, and why.
+    pub unsupported: Option<String>,
 }
 
 impl Doctor {
@@ -49,6 +51,9 @@ impl Doctor {
 
     /// One sentence for the bar's tooltip and the drawer.
     pub fn summary(&self) -> String {
+        if let Some(why) = &self.unsupported {
+            return why.clone();
+        }
         if self.not_installed {
             return "openvpn3 is not installed".into();
         }
@@ -323,8 +328,7 @@ pub fn outdated_services(proc_root: &Path) -> Vec<String> {
     else {
         return vec![];
     };
-    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
-    let ticks = if ticks > 0.0 { ticks } else { 100.0 };
+    let ticks = clock_ticks();
     let Ok(rd) = std::fs::read_dir(proc_root) else {
         return vec![];
     };
@@ -365,6 +369,15 @@ pub fn outdated_services(proc_root: &Path) -> Vec<String> {
     out
 }
 
+/// Clock ticks a second, as `/proc/<pid>/stat` counts them.
+fn clock_ticks() -> f64 {
+    #[cfg(unix)]
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+    #[cfg(not(unix))]
+    let ticks = 0.0;
+    if ticks > 0.0 { ticks } else { 100.0 }
+}
+
 /// Runs every check.
 pub fn examine(cfg: &crate::config::DoctorConfig, now: f64) -> Doctor {
     let bins = binaries(&cfg.binaries);
@@ -383,6 +396,7 @@ pub fn examine(cfg: &crate::config::DoctorConfig, now: f64) -> Doctor {
         // An empty list turns the check off; a list that finds nothing
         // means openvpn3 is not there.
         not_installed: !cfg.binaries.is_empty() && bins.is_empty(),
+        unsupported: None,
     }
 }
 
@@ -399,6 +413,8 @@ pub fn ld_cache_stamp() -> Option<std::time::SystemTime> {
 mod tests {
     use super::*;
 
+    // The test binary is an ELF file linked against glibc only on Linux.
+    #[cfg(target_os = "linux")]
     #[test]
     fn reads_this_test_binary() {
         let exe = std::env::current_exe().unwrap();
@@ -414,6 +430,8 @@ mod tests {
         assert!(elf_needs(b"#!/bin/sh\necho hi\n").is_none());
     }
 
+    // The test binary is an ELF file linked against glibc only on Linux.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_missing_library_is_found_missing() {
         let exe = std::env::current_exe().unwrap();
@@ -457,10 +475,13 @@ mod tests {
             Some(1_794_000_000.0)
         );
         // This process started after boot and before now.
-        let me = std::fs::read_to_string("/proc/self/stat").unwrap();
-        let b = boot_time(&std::fs::read_to_string("/proc/stat").unwrap()).unwrap();
-        let t = started(&me, b, unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64).unwrap();
-        assert!(t >= b && t <= crate::now() + 1.0);
+        #[cfg(target_os = "linux")]
+        {
+            let me = std::fs::read_to_string("/proc/self/stat").unwrap();
+            let b = boot_time(&std::fs::read_to_string("/proc/stat").unwrap()).unwrap();
+            let t = started(&me, b, clock_ticks()).unwrap();
+            assert!(t >= b && t <= crate::now() + 1.0);
+        }
     }
 
     #[test]

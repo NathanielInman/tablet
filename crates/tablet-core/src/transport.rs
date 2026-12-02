@@ -1,25 +1,66 @@
-//! The daemon's local socket: a Unix socket only the user can open.
+//! The daemon's local socket. A Unix socket only the user can open on Linux
+//! and macOS; on Windows a localhost TCP port guarded by a random token,
+//! both written to a file in the user's own runtime directory.
 
 use anyhow::{Context, Result, anyhow};
-use std::path::Path;
+use std::io::BufReader;
+#[cfg(windows)]
+use std::io::{BufRead, Write};
 use std::time::Duration;
 
+#[cfg(unix)]
 pub type Stream = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+pub type Stream = std::net::TcpStream;
 
-pub fn connect_to(path: &Path, timeout: Option<Duration>) -> Result<Stream> {
-    let s = Stream::connect(path).with_context(|| format!("cannot reach {}", path.display()))?;
+/// Where clients find the daemon: the socket, or on Windows the file that
+/// holds its port and token.
+pub fn endpoint() -> std::path::PathBuf {
+    if cfg!(windows) {
+        crate::paths::runtime_dir().join("tablet.port")
+    } else {
+        crate::paths::socket_path()
+    }
+}
+
+/// Connects to the daemon, giving up on reads and writes after `timeout`.
+pub fn connect_with(timeout: Option<Duration>) -> Result<Stream> {
+    let path = endpoint();
+    let s = open(&path).with_context(|| format!("cannot reach {}", path.display()))?;
     s.set_read_timeout(timeout)?;
     s.set_write_timeout(timeout)?;
     Ok(s)
 }
 
+#[cfg(unix)]
+fn open(path: &std::path::Path) -> Result<Stream> {
+    Ok(Stream::connect(path)?)
+}
+
+#[cfg(windows)]
+fn open(path: &std::path::Path) -> Result<Stream> {
+    let text = std::fs::read_to_string(path)?;
+    let (port, token) = parse_port_file(&text).ok_or_else(|| anyhow!("bad port file"))?;
+    let mut s = Stream::connect(("127.0.0.1", port))?;
+    s.write_all(format!("AUTH {token}\n").as_bytes())?;
+    Ok(s)
+}
+
+/// `<port> <token>` from the port file.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_port_file(text: &str) -> Option<(u16, String)> {
+    let mut it = text.split_whitespace();
+    let port = it.next()?.parse().ok()?;
+    let token = it.next()?.to_string();
+    Some((port, token))
+}
+
 /// Connects to the Tablet daemon.
 pub fn connect() -> Result<Stream> {
-    let path = crate::paths::socket_path();
-    connect_to(&path, None).map_err(|_| {
+    connect_with(None).map_err(|_| {
         anyhow!(
             "cannot reach the Tablet daemon at {} (start it with `tablet daemon`)",
-            path.display()
+            endpoint().display()
         )
     })
 }
@@ -49,20 +90,56 @@ impl std::error::Error for AlreadyRunning {}
 /// `packaging/systemd/tablet.service` names it in `RestartPreventExitStatus`.
 pub const ALREADY_RUNNING: i32 = 75;
 
+/// What a new connection must show before the daemon reads its requests:
+/// nothing on Unix (the socket's file mode already decided), the token on
+/// Windows.
+#[derive(Clone, Default)]
+pub struct Guard {
+    #[cfg(windows)]
+    token: String,
+}
+
+impl Guard {
+    /// Reads and checks a new connection's credentials.
+    pub fn admits(&self, reader: &mut BufReader<Stream>) -> bool {
+        #[cfg(unix)]
+        {
+            let _ = reader;
+            true
+        }
+        #[cfg(windows)]
+        {
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                return false;
+            }
+            line.trim_end()
+                .strip_prefix("AUTH ")
+                .is_some_and(|t| t == self.token)
+        }
+    }
+}
+
 pub struct Listener {
+    #[cfg(unix)]
     inner: std::os::unix::net::UnixListener,
-    /// Held for the daemon's lifetime; the kernel drops the lock if it dies.
+    #[cfg(windows)]
+    inner: std::net::TcpListener,
+    guard: Guard,
+    /// Held for the daemon's lifetime; the system drops the lock if it dies.
     _lock: std::fs::File,
 }
 
 impl Listener {
     pub fn bind() -> Result<Listener> {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::PermissionsExt;
         let dir = crate::paths::runtime_dir();
         std::fs::create_dir_all(&dir)?;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        let path = crate::paths::socket_path();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let path = endpoint();
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -70,17 +147,114 @@ impl Listener {
             .open(crate::paths::lock_path())?;
         // Two daemons started at once (the bar and the art module) must not
         // both bind: the second would unlink the first one's socket.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if lock.try_lock().is_err() {
             return Err(AlreadyRunning(path).into());
         }
         let _ = std::fs::remove_file(&path);
-        let inner = std::os::unix::net::UnixListener::bind(&path)
-            .with_context(|| format!("binding {}", path.display()))?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        Ok(Listener { inner, _lock: lock })
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let inner = std::os::unix::net::UnixListener::bind(&path)
+                .with_context(|| format!("binding {}", path.display()))?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            Ok(Listener {
+                inner,
+                guard: Guard::default(),
+                _lock: lock,
+            })
+        }
+        #[cfg(windows)]
+        {
+            let inner = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+            let port = inner.local_addr()?.port();
+            let token = random_token();
+            std::fs::write(&path, format!("{port} {token}\n"))
+                .with_context(|| format!("writing {}", path.display()))?;
+            Ok(Listener {
+                inner,
+                guard: Guard { token },
+                _lock: lock,
+            })
+        }
     }
 
     pub fn accept(&self) -> std::io::Result<Stream> {
         self.inner.accept().map(|(s, _)| s)
+    }
+
+    /// What each connection is checked against.
+    pub fn guard(&self) -> Guard {
+        self.guard.clone()
+    }
+}
+
+/// 32 random bytes as hex, from the system's randomly keyed hasher.
+#[cfg(windows)]
+fn random_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut out = String::new();
+    for i in 0..4u64 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(i ^ std::process::id() as u64);
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        );
+        out.push_str(&format!("{:016x}", h.finish()));
+    }
+    out
+}
+
+/// A connected pair of streams, for tests.
+pub fn pair() -> std::io::Result<(Stream, Stream)> {
+    #[cfg(unix)]
+    {
+        Stream::pair()
+    }
+    #[cfg(windows)]
+    {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let a = Stream::connect(l.local_addr()?)?;
+        let (b, _) = l.accept()?;
+        Ok((a, b))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn port_files() {
+        assert_eq!(
+            parse_port_file("51234 abc123\n"),
+            Some((51234, "abc123".into()))
+        );
+        assert_eq!(parse_port_file("51234\n"), None);
+        assert_eq!(parse_port_file("port token"), None);
+    }
+
+    #[test]
+    fn a_guard_checks_the_first_line() {
+        use std::io::Write;
+        let (mut a, b) = pair().unwrap();
+        let guard = Guard {
+            #[cfg(windows)]
+            token: "right".into(),
+        };
+        #[cfg(windows)]
+        a.write_all(b"AUTH right\n").unwrap();
+        a.write_all(b"{}\n").unwrap();
+        let mut r = BufReader::new(b);
+        assert!(guard.admits(&mut r));
+        #[cfg(windows)]
+        {
+            let (mut a, b) = pair().unwrap();
+            a.write_all(b"AUTH wrong\n").unwrap();
+            assert!(!guard.admits(&mut BufReader::new(b)));
+        }
     }
 }

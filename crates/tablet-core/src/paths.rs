@@ -5,7 +5,8 @@
 use std::path::PathBuf;
 
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME")
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(var)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
 }
@@ -33,13 +34,30 @@ fn xdg_config() -> PathBuf {
 }
 
 pub fn config_dir() -> PathBuf {
-    env_dir("TABLET_CONFIG_DIR").unwrap_or_else(|| xdg_config().join("tablet"))
+    if let Some(d) = env_dir("TABLET_CONFIG_DIR") {
+        return d;
+    }
+    if cfg!(windows) {
+        return env_dir("APPDATA")
+            .unwrap_or_else(|| home().join("AppData/Roaming"))
+            .join("tablet");
+    }
+    // The XDG layout on macOS too: it is where developers keep dot-files.
+    xdg_config().join("tablet")
+}
+
+/// `%LOCALAPPDATA%`, where Windows keeps per-machine user data.
+fn local_app_data() -> PathBuf {
+    env_dir("LOCALAPPDATA").unwrap_or_else(|| home().join("AppData/Local"))
 }
 
 /// Logs and the history of sessions.
 pub fn state_dir() -> PathBuf {
     if let Some(d) = env_dir("TABLET_STATE_DIR") {
         return d;
+    }
+    if cfg!(windows) {
+        return local_app_data().join("tablet").join("state");
     }
     env_dir("XDG_STATE_HOME")
         .unwrap_or_else(|| home().join(".local/state"))
@@ -62,7 +80,7 @@ pub fn runtime_dir() -> PathBuf {
     }
     #[cfg(not(unix))]
     {
-        home().join(".tablet").join("run")
+        local_app_data().join("tablet").join("run")
     }
 }
 

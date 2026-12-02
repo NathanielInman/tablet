@@ -118,8 +118,14 @@ pub fn date(t: f64) -> String {
 fn tm(t: f64) -> libc::tm {
     let secs = t as libc::time_t;
     let mut out: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are to live locals.
+    #[cfg(unix)]
     unsafe {
         libc::localtime_r(&secs, &mut out);
+    }
+    #[cfg(windows)]
+    unsafe {
+        libc::localtime_s(&mut out, &secs);
     }
     out
 }

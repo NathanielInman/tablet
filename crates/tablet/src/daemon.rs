@@ -1,18 +1,18 @@
-//! The daemon: follows openvpn3's sessions on the system bus, checks that a
-//! connected tunnel actually works, keeps an eye on openvpn3's own health,
-//! serves the socket, feeds the bar module, and starts the drawer the first
-//! time it is asked for.
+//! The daemon: follows the VPN client's sessions through its driver
+//! (openvpn3 on the system bus, on Linux), checks that a connected tunnel
+//! actually works, keeps an eye on the client's own health, serves the
+//! socket, feeds the bar module, and starts the drawer the first time it is
+//! asked for.
 //!
-//! Sessions are followed through openvpn3's signals (`SessionManagerEvent`,
-//! `StatusChange`, `PropertiesChanged`) and the bus's `NameOwnerChanged`.
-//! openvpn3 does not promise to send every status change to every listener,
-//! so while a session exists its properties are also read every few seconds
-//! (one D-Bus call each); with no session nothing is read, and openvpn3 is
-//! never started just to be asked. Every D-Bus call, probe and command runs
-//! on a helper thread or a client's connection thread, never under the lock
-//! that feeds the bar.
+//! The driver signals sessions coming, going and changing. openvpn3 does
+//! not promise to send every status change to every listener, so while a
+//! session exists its properties are also read every few seconds (one D-Bus
+//! call each); with no session nothing is read, and openvpn3 is never
+//! started just to be asked. Every D-Bus call, probe and command runs on a
+//! helper thread or a client's connection thread, never under the lock that
+//! feeds the bar.
 
-use crate::dbus;
+use crate::driver::{self, Driver, Signal};
 use anyhow::{Result, anyhow};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -21,13 +21,10 @@ use std::time::{Duration, Instant};
 use tablet_core::checks::{self, Report};
 use tablet_core::config::Config;
 use tablet_core::model::{Ask, Entry, Phase};
-use tablet_core::openvpn::{BUS, IFACE, MANAGER_PATH, Status};
 use tablet_core::protocol::{Event, Reply, Request, SubKind};
 use tablet_core::state::{Effect, Model};
-use tablet_core::transport::{Listener, Stream};
-use tablet_core::{doctor, now, paths};
-use zbus::message::Type as MsgType;
-use zbus::{Connection, MatchRule};
+use tablet_core::transport::{Guard, Listener, Stream};
+use tablet_core::{now, paths};
 
 /// How often a session's properties are read while one exists.
 const WATCH_EVERY: Duration = Duration::from_secs(5);
@@ -59,7 +56,7 @@ struct State {
 pub struct Daemon {
     state: Mutex<State>,
     cv: Condvar,
-    conn: Connection,
+    driver: Box<dyn Driver>,
 }
 
 type Shared = Arc<Daemon>;
@@ -140,13 +137,15 @@ fn load_history() -> Vec<Entry> {
 }
 
 fn append_history(e: &Entry) {
-    use std::os::unix::fs::OpenOptionsExt;
     let _ = std::fs::create_dir_all(paths::state_dir());
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(paths::history_file())
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(paths::history_file())
         && let Ok(line) = serde_json::to_string(e)
     {
         let _ = writeln!(f, "{line}");
@@ -209,9 +208,9 @@ fn refresh(d: &Shared, st: &mut State) {
 /// Reads every session again. Never starts openvpn3: with nobody owning its
 /// name there is nothing to read.
 fn rescan(d: &Shared) {
-    let alive = dbus::has_owner(&d.conn, BUS);
+    let alive = d.driver.alive();
     let list = if alive {
-        match dbus::sessions(&d.conn) {
+        match d.driver.sessions() {
             Ok(l) => Some(l),
             Err(e) => {
                 eprintln!("tablet: reading openvpn3's sessions: {e:#}");
@@ -231,7 +230,7 @@ fn rescan(d: &Shared) {
 
 /// Reads one session again (after a signal about it).
 fn reread(d: &Shared, path: &str) {
-    match dbus::session(&d.conn, path) {
+    match d.driver.session(path) {
         Ok(s) => {
             let mut st = d.lock();
             st.m.session(s, now());
@@ -242,139 +241,75 @@ fn reread(d: &Shared, path: &str) {
     }
 }
 
-fn rule(iface: &str, member: &str) -> zbus::match_rule::Builder<'static> {
-    MatchRule::builder()
-        .msg_type(MsgType::Signal)
-        .interface(iface.to_string())
-        .member(member.to_string())
-}
-
-/// Sessions created and destroyed.
-fn watch_manager(d: Shared) -> Result<()> {
-    let r = rule(IFACE, "SessionManagerEvent")
-        .path(MANAGER_PATH.to_string())
-        .build()?;
-    for msg in dbus::signals(&d.conn, r, 64)? {
-        if msg.is_err() {
-            continue;
-        }
-        let d = d.clone();
-        std::thread::spawn(move || rescan(&d));
-    }
-    Err(anyhow!("the system bus closed"))
-}
-
-/// A session's status moved on.
-fn watch_status(d: Shared) -> Result<()> {
-    let r = rule(IFACE, "StatusChange")
-        .path_namespace(MANAGER_PATH.to_string())
-        .build()?;
-    for msg in dbus::signals(&d.conn, r, 256)? {
-        let Ok(msg) = msg else { continue };
-        let header = msg.header();
-        let Some(path) = header.path().map(|p| p.to_string()) else {
-            continue;
-        };
-        if path == MANAGER_PATH {
-            continue;
-        }
-        let Ok((major, minor, message)) = msg.body().deserialize::<(u32, u32, String)>() else {
-            continue;
-        };
-        let mut st = d.lock();
-        if st.m.status(
-            &path,
-            Status {
-                major,
-                minor,
-                message,
-            },
-        ) {
-            refresh(&d, &mut st);
-            drop(st);
-        } else {
-            drop(st);
-        }
-        // The counters and device may have changed too; read it whole.
-        let d = d.clone();
-        std::thread::spawn(move || reread(&d, &path));
-    }
-    Err(anyhow!("the system bus closed"))
-}
-
-/// Property changes and sign-in prompts on a session.
-fn watch_props(d: Shared) -> Result<()> {
-    let r = MatchRule::builder()
-        .msg_type(MsgType::Signal)
-        .path_namespace(MANAGER_PATH.to_string())
-        .build()?;
-    for msg in dbus::signals(&d.conn, r, 256)? {
-        let Ok(msg) = msg else { continue };
-        let header = msg.header();
-        let member = header.member().map(|m| m.to_string()).unwrap_or_default();
-        if !matches!(member.as_str(), "PropertiesChanged" | "AttentionRequired") {
-            continue;
-        }
-        let Some(path) = header.path().map(|p| p.to_string()) else {
-            continue;
-        };
-        if path == MANAGER_PATH {
-            continue;
-        }
-        let d = d.clone();
-        std::thread::spawn(move || reread(&d, &path));
-    }
-    Err(anyhow!("the system bus closed"))
-}
-
-/// openvpn3's session manager starting or stopping.
-fn watch_names(d: Shared) -> Result<()> {
-    let r = rule("org.freedesktop.DBus", "NameOwnerChanged")
-        .path("/org/freedesktop/DBus")
-        .build()?;
-    for msg in dbus::signals(&d.conn, r, 64)? {
-        let Ok(msg) = msg else { continue };
-        let Ok((name, _, _)) = msg.body().deserialize::<(String, String, String)>() else {
-            continue;
-        };
-        if name == BUS {
+/// What the daemon does with each of the driver's signals. Reads run on
+/// threads of their own, so a slow client never holds up the next signal.
+fn on_signal(d: &Shared, sig: Signal) {
+    match sig {
+        Signal::Rescan => {
             let d = d.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(200));
-                rescan(&d);
-            });
+            std::thread::spawn(move || rescan(&d));
         }
+        Signal::Reread(path) => {
+            let d = d.clone();
+            std::thread::spawn(move || reread(&d, &path));
+        }
+        Signal::Status(path, status) => {
+            let mut st = d.lock();
+            if st.m.status(&path, status) {
+                refresh(d, &mut st);
+            }
+            drop(st);
+            // The counters and device may have changed too; read it whole.
+            let d = d.clone();
+            std::thread::spawn(move || reread(&d, &path));
+        }
+        Signal::Gone => retire(&mut d.lock()),
     }
-    Err(anyhow!("the system bus closed"))
-}
-
-/// Keeps a watcher alive; exits when the bus itself is gone.
-fn keep(d: &Shared, name: &'static str, f: fn(Shared) -> Result<()>) {
-    let d = d.clone();
-    std::thread::spawn(move || {
-        loop {
-            if let Err(e) = f(d.clone()) {
-                eprintln!("tablet: {name} watcher: {e:#}");
-            }
-            if !dbus::bus_alive(&d.conn) {
-                eprintln!("tablet: the system bus is gone");
-                retire(&mut d.lock());
-            }
-            std::thread::sleep(Duration::from_secs(2));
-        }
-    });
 }
 
 /// Seconds of `clock`.
+#[cfg(unix)]
 fn clock_secs(clock: libc::clockid_t) -> f64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
+    // SAFETY: ts is a live local.
     unsafe {
         libc::clock_gettime(clock, &mut ts);
     }
     ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
+}
+
+/// Two clocks in seconds: one that runs while the machine sleeps and one
+/// that stops. They drift apart by however long it slept.
+#[cfg(target_os = "linux")]
+fn clocks() -> (f64, f64) {
+    (
+        clock_secs(libc::CLOCK_BOOTTIME),
+        clock_secs(libc::CLOCK_MONOTONIC),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn clocks() -> (f64, f64) {
+    (
+        clock_secs(libc::CLOCK_MONOTONIC),
+        clock_secs(libc::CLOCK_UPTIME_RAW),
+    )
+}
+
+#[cfg(windows)]
+fn clocks() -> (f64, f64) {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+    use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
+    let mut unbiased = 0u64;
+    // SAFETY: plain reads of the system's clocks into a live local.
+    let ticks = unsafe {
+        QueryUnbiasedInterruptTime(&mut unbiased);
+        GetTickCount64()
+    };
+    (ticks as f64 / 1e3, unbiased as f64 / 1e7)
 }
 
 /// Reads sessions every few seconds while one exists (for the counters and
@@ -383,16 +318,10 @@ fn clock_secs(clock: libc::clockid_t) -> f64 {
 /// jumps while the monotonic clock does not, and every tunnel is checked
 /// a few seconds later.
 fn watcher(d: Shared) {
-    let mut last = (
-        clock_secs(libc::CLOCK_BOOTTIME),
-        clock_secs(libc::CLOCK_MONOTONIC),
-    );
+    let mut last = clocks();
     loop {
         std::thread::sleep(WATCH_EVERY);
-        let now_clocks = (
-            clock_secs(libc::CLOCK_BOOTTIME),
-            clock_secs(libc::CLOCK_MONOTONIC),
-        );
+        let now_clocks = clocks();
         let slept = (now_clocks.0 - last.0) - (now_clocks.1 - last.1);
         last = now_clocks;
         if slept > 10.0 {
@@ -459,14 +388,14 @@ fn run_checks(d: &Shared, profile: &str) -> Option<Report> {
         ..Default::default()
     };
     if !device.is_empty() {
-        r.dns = dbus::link_dns(&d.conn, &device);
+        r.dns = d.driver.link_dns(&device);
         if let Some(dns) = &r.dns {
             r.dns_missing = dns.missing(&p.dns, &p.zones);
             if p.apply_dns && !r.dns_missing.is_empty() {
-                match dbus::set_link_dns(&d.conn, &device, &p.dns, &p.zones) {
+                match d.driver.set_link_dns(&device, &p.dns, &p.zones) {
                     Ok(()) => {
                         r.dns_applied = true;
-                        r.dns = dbus::link_dns(&d.conn, &device);
+                        r.dns = d.driver.link_dns(&device);
                         r.dns_missing = r
                             .dns
                             .as_ref()
@@ -548,18 +477,18 @@ fn checker(d: Shared) {
 /// Runs the doctor and records what it found.
 fn examine(d: &Shared) {
     let cfg = d.lock().m.cfg.doctor.clone();
-    let found = doctor::examine(&cfg, now());
+    let found = d.driver.examine(&cfg, now());
     let mut st = d.lock();
     st.m.set_doctor(found, now());
     refresh(d, &mut st);
 }
 
-/// Runs the doctor at start and whenever the dynamic linker's cache
-/// changes (a package update).
+/// Runs the doctor at start and whenever the client may have been updated
+/// (for openvpn3, the dynamic linker's cache changed).
 fn doctor_watch(d: Shared) {
     let mut seen = None;
     loop {
-        let stamp = doctor::ld_cache_stamp();
+        let stamp = d.driver.stamp();
         if seen.is_none() || stamp != seen.flatten() {
             seen = Some(stamp);
             examine(&d);
@@ -569,17 +498,18 @@ fn doctor_watch(d: Shared) {
 }
 
 /// Splits a configured command line into words (no shell).
-fn words(cmd: &str) -> Vec<String> {
+pub(crate) fn words(cmd: &str) -> Vec<String> {
     tablet_core::config::expand_command(cmd)
         .split_whitespace()
         .map(String::from)
         .collect()
 }
 
-/// Starts `openvpn3 session-start --config <ovpn>` for a profile on a
-/// helper thread. openvpn3 opens the web sign-in page itself.
+/// Starts the driver's command for a profile (`openvpn3 session-start
+/// --config <ovpn>`) on a helper thread. openvpn3 opens the web sign-in
+/// page itself.
 fn start(d: &Shared, profile: &str) -> Result<()> {
-    let (cmd, ovpn, timeout) = {
+    let (mut c, ovpn, timeout) = {
         let st = d.lock();
         let p =
             st.m.cfg
@@ -590,20 +520,13 @@ fn start(d: &Shared, profile: &str) -> Result<()> {
             return Err(anyhow!("{} does not exist", paths::tilde(&ovpn)));
         }
         (
-            words(&st.m.cfg.openvpn3.command),
+            d.driver.start_command(&st.m.cfg, &ovpn)?,
             ovpn,
             Duration::from_secs(st.m.cfg.openvpn3.start_timeout.max(10)),
         )
     };
-    let Some((program, args)) = cmd.split_first() else {
-        return Err(anyhow!("openvpn3.command is empty"));
-    };
-    let mut c = std::process::Command::new(program);
-    c.args(args)
-        .arg("session-start")
-        .arg("--config")
-        .arg(&ovpn)
-        .stdin(std::process::Stdio::null())
+    let program = c.get_program().to_string_lossy().into_owned();
+    c.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     {
@@ -792,7 +715,7 @@ fn disconnect(d: &Shared, profile: Option<String>) -> Result<String> {
     }
     let mut errors = vec![];
     for p in &paths {
-        if let Err(e) = dbus::session_call(&d.conn, p, "Disconnect") {
+        if let Err(e) = d.driver.disconnect(p) {
             errors.push(format!("{e:#}"));
         }
     }
@@ -815,7 +738,7 @@ fn reconnect(d: &Shared, profile: Option<String>) -> Result<String> {
         st.m.paths_of(&name)
     };
     for p in &paths {
-        let _ = dbus::session_call(&d.conn, p, "Disconnect");
+        let _ = d.driver.disconnect(p);
     }
     if !paths.is_empty() {
         // Give the old tunnel a moment to go, so the new one gets its
@@ -852,7 +775,7 @@ fn ack(d: &Shared, profile: Option<String>) -> Result<String> {
         // A failed session that lingers is cleared away.
         if failed {
             for p in &paths {
-                let _ = dbus::session_call(&d.conn, p, "Disconnect");
+                let _ = d.driver.disconnect(p);
             }
         }
     }
@@ -1104,12 +1027,15 @@ fn result(r: Result<String>) -> Reply {
     }
 }
 
-fn handle(d: Shared, stream: Stream) {
+fn handle(d: Shared, stream: Stream, guard: Guard) {
     let Ok(read_half) = stream.try_clone() else {
         return;
     };
     let mut writer = stream;
-    let reader = BufReader::new(read_half);
+    let mut reader = BufReader::new(read_half);
+    if !guard.admits(&mut reader) {
+        return;
+    }
     for line in reader.lines() {
         let Ok(line) = line else { return };
         if line.trim().is_empty() {
@@ -1272,7 +1198,7 @@ pub fn run() -> Result<i32> {
         }
         Err(e) => return Err(e),
     };
-    let conn = dbus::connect()?;
+    let driver = driver::open()?;
     let (cfg, cfg_error) = Config::load();
     if let Some(e) = &cfg_error {
         eprintln!("tablet: {e}");
@@ -1289,13 +1215,13 @@ pub fn run() -> Result<i32> {
             starting: vec![],
         }),
         cv: Condvar::new(),
-        conn,
+        driver,
     });
     // Watch first, then scan, so nothing that changes in between is lost.
-    keep(&d, "session manager", watch_manager);
-    keep(&d, "status", watch_status);
-    keep(&d, "properties", watch_props);
-    keep(&d, "names", watch_names);
+    {
+        let d2 = d.clone();
+        d.driver.watch(Arc::new(move |sig| on_signal(&d2, sig)));
+    }
     rescan(&d);
     for (name, f) in [
         ("watcher", watcher as fn(Shared)),
@@ -1314,12 +1240,16 @@ pub fn run() -> Result<i32> {
             eprintln!("tablet: cannot watch the config; restart to pick up changes");
         });
     }
-    eprintln!("tablet: listening on {}", paths::socket_path().display());
+    eprintln!(
+        "tablet: listening on {}",
+        tablet_core::transport::endpoint().display()
+    );
     loop {
         match listener.accept() {
             Ok(stream) => {
                 let d = d.clone();
-                std::thread::spawn(move || handle(d, stream));
+                let guard = listener.guard();
+                std::thread::spawn(move || handle(d, stream, guard));
             }
             Err(e) => {
                 eprintln!("tablet: accept failed: {e}");
@@ -1334,7 +1264,7 @@ mod tests {
     use super::*;
 
     fn pair() -> (Stream, Stream) {
-        let (a, b) = Stream::pair().unwrap();
+        let (a, b) = tablet_core::transport::pair().unwrap();
         a.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
         (a, b)
     }

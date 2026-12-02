@@ -138,9 +138,7 @@ fn command(req: Request) -> Result<i32> {
 /// Asks the daemon to quit and waits until that daemon is gone.
 fn stop_daemon() -> bool {
     use std::io::{BufRead, BufReader};
-    let Ok(mut s) =
-        tablet_core::transport::connect_to(&paths::socket_path(), Some(Duration::from_secs(2)))
-    else {
+    let Ok(mut s) = tablet_core::transport::connect_with(Some(Duration::from_secs(2))) else {
         return true;
     };
     let line = serde_json::to_string(&Request::Quit).unwrap_or_default();
@@ -199,15 +197,7 @@ fn start_daemon() -> Result<()> {
             .stdin(std::process::Stdio::null())
             .stdout(out.try_clone()?)
             .stderr(out);
-        use std::os::unix::process::CommandExt;
-        // Its own session, so restarting the bar does not take the daemon
-        // with it.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
+        detach(&mut cmd);
         Ok(cmd.spawn()?)
     };
     let mut child = spawn()?;
@@ -241,12 +231,52 @@ fn open(toggle: bool, args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
+/// Its own session, so restarting the bar does not take the daemon with
+/// it.
+#[cfg(unix)]
+fn detach(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+}
+
+/// No console window, and out of the console's process group, so closing
+/// the terminal that started it does not end the daemon.
+#[cfg(windows)]
+fn detach(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    cmd.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
+}
+
+/// Runs `cmd` in place of this process. Windows has no exec, so there it
+/// runs the command, waits, and exits with its status. Returns only when
+/// the command cannot be run.
+fn exec(cmd: &mut std::process::Command) -> std::io::Error {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.exec()
+    }
+    #[cfg(windows)]
+    {
+        match cmd.status() {
+            Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+            Err(e) => e,
+        }
+    }
+}
+
 /// Runs the new `tablet bar` in this process after an upgrade replaced the
 /// binary.
 fn reexec_bar() {
-    use std::os::unix::process::CommandExt;
     if let Some(exe) = paths::exe() {
-        let err = std::process::Command::new(exe).arg("bar").exec();
+        let err = exec(std::process::Command::new(exe).arg("bar"));
         eprintln!("tablet: cannot restart the bar module: {err}");
     }
 }
@@ -395,7 +425,12 @@ fn status(json: bool) -> Result<i32> {
             a.reason
         );
     }
-    println!("{:<10}{}", "openvpn3", s.doctor.summary());
+    let client = if s.doctor.unsupported.is_some() {
+        "vpn"
+    } else {
+        "openvpn3"
+    };
+    println!("{:<10}{}", client, s.doctor.summary());
     if let Some(e) = &s.config_error {
         println!("\nconfig: {e}");
     }
@@ -557,7 +592,16 @@ fn why(args: &[String]) -> Result<i32> {
 }
 
 /// The nearest ancestor that is not a shell or a wrapper: the agent or
+/// program that ran `tablet need`. Read from `/proc`, so empty on other
+/// platforms.
+#[cfg(not(target_os = "linux"))]
+fn requester() -> String {
+    String::new()
+}
+
+/// The nearest ancestor that is not a shell or a wrapper: the agent or
 /// program that ran `tablet need`.
+#[cfg(target_os = "linux")]
 fn requester() -> String {
     const SKIP: [&str; 10] = [
         "sh", "bash", "zsh", "fish", "dash", "nu", "env", "timeout", "sudo", "tablet",
@@ -662,10 +706,7 @@ fn need(args: &[String]) -> Result<i32> {
             n.command.join(" ")
         );
     }
-    use std::os::unix::process::CommandExt;
-    let err = std::process::Command::new(&n.command[0])
-        .args(&n.command[1..])
-        .exec();
+    let err = exec(std::process::Command::new(&n.command[0]).args(&n.command[1..]));
     Err(anyhow!("cannot run {}: {err}", n.command[0]))
 }
 
@@ -714,6 +755,7 @@ fn report(ok: Option<bool>, what: &str, detail: &str) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn on_path(program: &str) -> Option<std::path::PathBuf> {
     if program.contains('/') {
         let p = paths::expand(program);
@@ -726,47 +768,12 @@ fn on_path(program: &str) -> Option<std::path::PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn doctor(repair: bool) -> Result<i32> {
-    if repair {
-        return command(Request::Repair);
-    }
+/// openvpn3, its libraries and services, the system bus and
+/// systemd-resolved. Returns whether something failed.
+#[cfg(target_os = "linux")]
+fn doctor_client(cfg: &Config) -> bool {
+    use crate::driver::dbus;
     let mut failed = false;
-    let (cfg, err) = Config::load();
-    match err {
-        Some(e) => {
-            failed = true;
-            report(Some(false), "config", &e);
-        }
-        None if paths::config_file().exists() => report(
-            Some(true),
-            "config",
-            &format!(
-                "{}, {} profile{}",
-                paths::tilde(&paths::config_file()),
-                cfg.profiles.len(),
-                if cfg.profiles.len() == 1 { "" } else { "s" }
-            ),
-        ),
-        None => report(
-            None,
-            "config",
-            "no config file: sessions show, but the lamp has nothing to connect",
-        ),
-    }
-    for p in &cfg.profiles {
-        let path = p.ovpn_path();
-        let ok = path.exists();
-        failed |= !ok;
-        report(
-            Some(ok),
-            &format!("profile {}", p.name),
-            &if ok {
-                paths::tilde(&path)
-            } else {
-                format!("{} does not exist", paths::tilde(&path))
-            },
-        );
-    }
     let cmd = cfg
         .openvpn3
         .command
@@ -825,9 +832,9 @@ fn doctor(repair: bool) -> Result<i32> {
             ),
         );
     }
-    match crate::dbus::connect() {
+    match dbus::connect() {
         Ok(conn) => {
-            let mgr = crate::dbus::has_owner(&conn, tablet_core::openvpn::BUS);
+            let mgr = dbus::has_owner(&conn, tablet_core::openvpn::BUS);
             report(
                 None,
                 "session manager",
@@ -837,7 +844,7 @@ fn doctor(repair: bool) -> Result<i32> {
                     "not running (openvpn3 starts it with the first session)"
                 },
             );
-            let resolved = crate::dbus::has_owner(&conn, crate::dbus::RESOLVED);
+            let resolved = dbus::has_owner(&conn, dbus::RESOLVED);
             report(
                 resolved.then_some(true),
                 "systemd-resolved",
@@ -870,16 +877,21 @@ fn doctor(repair: bool) -> Result<i32> {
             },
         );
     }
-    let alive = tablet_core::transport::daemon_alive();
-    report(
-        alive.then_some(true),
-        "daemon",
-        if alive {
-            "running"
-        } else {
-            "not running (`tablet bar` or a command starts it)"
-        },
-    );
+    failed
+}
+
+#[cfg(not(target_os = "linux"))]
+fn doctor_client(cfg: &Config) -> bool {
+    let found = crate::driver::open()
+        .map(|d| d.examine(&cfg.doctor, now()).summary())
+        .unwrap_or_else(|e| format!("{e:#}"));
+    report(Some(false), "VPN driver", &found);
+    true
+}
+
+/// The Linux desktop pieces: the compositor, waybar and the drawer.
+#[cfg(target_os = "linux")]
+fn doctor_desktop() {
     match bar_anchor::compositor() {
         Some("Hyprland") => report(
             Some(true),
@@ -929,6 +941,70 @@ fn doctor(repair: bool) -> Result<i32> {
             "tablet-board not next to tablet; it must be on PATH",
         ),
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn doctor_desktop() {
+    report(
+        None,
+        "drawer",
+        "the waybar module and the drawer are Linux only; use the CLI here",
+    );
+}
+
+fn doctor(repair: bool) -> Result<i32> {
+    if repair {
+        return command(Request::Repair);
+    }
+    let mut failed = false;
+    let (cfg, err) = Config::load();
+    match err {
+        Some(e) => {
+            failed = true;
+            report(Some(false), "config", &e);
+        }
+        None if paths::config_file().exists() => report(
+            Some(true),
+            "config",
+            &format!(
+                "{}, {} profile{}",
+                paths::tilde(&paths::config_file()),
+                cfg.profiles.len(),
+                if cfg.profiles.len() == 1 { "" } else { "s" }
+            ),
+        ),
+        None => report(
+            None,
+            "config",
+            "no config file: sessions show, but the lamp has nothing to connect",
+        ),
+    }
+    for p in &cfg.profiles {
+        let path = p.ovpn_path();
+        let ok = path.exists();
+        failed |= !ok;
+        report(
+            Some(ok),
+            &format!("profile {}", p.name),
+            &if ok {
+                paths::tilde(&path)
+            } else {
+                format!("{} does not exist", paths::tilde(&path))
+            },
+        );
+    }
+    failed |= doctor_client(&cfg);
+    let alive = tablet_core::transport::daemon_alive();
+    report(
+        alive.then_some(true),
+        "daemon",
+        if alive {
+            "running"
+        } else {
+            "not running (`tablet bar` or a command starts it)"
+        },
+    );
+    doctor_desktop();
     Ok(if failed { 1 } else { 0 })
 }
 
