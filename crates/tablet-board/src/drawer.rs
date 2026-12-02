@@ -869,8 +869,11 @@ impl Drawer {
             .is_some_and(|(n, at)| n == name && tablet_core::now() - at < SETTLES.as_secs_f64())
     }
 
-    /// Exits: a restart, or an upgrade.
+    /// Exits, leaving nothing behind in the compositor.
     fn quit(&self) {
+        if let Some(o) = &self.outside {
+            o.shutdown();
+        }
         std::process::exit(0)
     }
 

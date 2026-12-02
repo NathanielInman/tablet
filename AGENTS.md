@@ -63,7 +63,8 @@ experiments never connect, disconnect or reconnect a real session.
 ## Isolation
 
 Point a dev build away from an installed Tablet with `TABLET_RUNTIME_DIR`
-(keep it short: socket paths have a length limit), `TABLET_STATE_DIR` and
+(keep it short: socket paths have a length limit; the drawer takes
+`BAR_ANCHOR_RUNTIME_DIR` from it when that is unset), `TABLET_STATE_DIR` and
 `TABLET_CONFIG_DIR`.
 
 Set `XDG_RUNTIME_DIR` on `dbus-run-session` itself, never inside it:
