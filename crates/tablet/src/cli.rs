@@ -44,7 +44,8 @@ Usage:
   tablet help [command]             this, or one command's part of it
   tablet bar                        the waybar module (prints JSON lines)
   tablet daemon                     run the daemon in the foreground
-  tablet restart                    restart the daemon and the drawer
+  tablet restart [--force]          restart the daemon and the drawer (with
+                                    --force, one that does not answer)
   tablet --version
 
 Config: ~/.config/tablet/config.toml
@@ -87,7 +88,7 @@ const fn with_valued(mut s: Spec, valued: &'static [&'static str]) -> Spec {
 /// Every command but `need`, whose arguments end at `--` ([`parse_need`]).
 const SPECS: &[Spec] = &[
     spec(&["daemon"], 0),
-    spec(&["restart"], 0),
+    with_flags(spec(&["restart"], 0), &["--force"]),
     spec(&["bar"], 0),
     // `flip` was the lamp's click until it acted on its own; a bar that
     // still runs it opens the drawer.
@@ -236,7 +237,7 @@ pub fn run(args: &[String]) -> Result<i32> {
     let profile = a.positional.clone();
     match name {
         "daemon" => crate::daemon::run(),
-        "restart" => restart(),
+        "restart" => restart(a.flag("--force")),
         "bar" => bar(),
         "toggle" | "show" => match a.value("--tab") {
             Some(t) if !TABS.contains(&t) => Ok(misused(
@@ -336,11 +337,37 @@ fn stop_daemon() -> bool {
     ok && lines.all(|l| l.is_ok())
 }
 
-fn restart() -> Result<i32> {
+/// Kills a daemon that does not answer: the process in its lock file, when
+/// that is a tablet.
+#[cfg(target_os = "linux")]
+fn kill_daemon() -> Result<()> {
+    let pid =
+        tablet_core::transport::holder().ok_or_else(|| anyhow!("no daemon says it is running"))?;
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+    if comm.trim() != "tablet" {
+        return Err(anyhow!("process {pid} is not a tablet daemon"));
+    }
+    // SAFETY: a signal to a process that was just looked at.
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kill_daemon() -> Result<()> {
+    Err(anyhow!("end the tablet process yourself"))
+}
+
+fn restart(force: bool) -> Result<i32> {
     if tablet_core::transport::daemon_alive() && !stop_daemon() {
-        return Err(anyhow!(
-            "the running daemon did not quit; stop it with `pkill -f 'tablet daemon'`"
-        ));
+        if !force {
+            return Err(anyhow!(
+                "the running daemon does not answer; `tablet restart --force` ends it"
+            ));
+        }
+        kill_daemon()?;
     }
     start_daemon()?;
     println!("tablet: daemon restarted; the drawer starts on the next click");
@@ -370,7 +397,6 @@ fn daemon_answers() -> bool {
 fn start_daemon() -> Result<()> {
     let exe = paths::exe().ok_or_else(|| anyhow!("cannot find the tablet binary"))?;
     let log = paths::daemon_log();
-    std::fs::create_dir_all(paths::state_dir())?;
     let spawn = || -> Result<std::process::Child> {
         let out = paths::open_log(&log)?;
         let mut cmd = std::process::Command::new(&exe);
@@ -382,6 +408,7 @@ fn start_daemon() -> Result<()> {
         Ok(cmd.spawn()?)
     };
     let mut child = spawn()?;
+    let mut tries = 3;
     let deadline = std::time::Instant::now() + Duration::from_secs(4);
     while std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
@@ -390,10 +417,27 @@ fn start_daemon() -> Result<()> {
             return Ok(());
         }
         if let Ok(Some(_)) = child.try_wait() {
+            if tries == 0 {
+                break;
+            }
+            tries -= 1;
+            std::thread::sleep(Duration::from_millis(400));
             child = spawn()?;
         }
     }
-    Err(anyhow!("the daemon did not start; see {}", log.display()))
+    let said = std::fs::read(&log)
+        .ok()
+        .and_then(|b| {
+            String::from_utf8_lossy(&b)
+                .lines()
+                .last()
+                .map(|l| format!(": {}", l.trim_start_matches("tablet: ")))
+        })
+        .unwrap_or_default();
+    Err(anyhow!(
+        "the daemon did not start{said} (see {})",
+        paths::tilde(&log)
+    ))
 }
 
 fn open(toggle: bool, args: &Args) -> Result<i32> {
@@ -579,7 +623,7 @@ fn status(json: bool) -> Result<i32> {
                     .unwrap_or_default()
             );
         }
-        if p.signin_url.is_some() {
+        if p.signin_page {
             println!(
                 "          a sign-in page is waiting: `tablet signin {}`",
                 p.name
@@ -1060,11 +1104,8 @@ fn unknown_profile(s: &Snapshot, name: &str) -> String {
 }
 
 fn history(count: usize) -> Result<i32> {
-    let text = std::fs::read_to_string(paths::history_file()).unwrap_or_default();
-    let entries: Vec<tablet_core::model::Entry> = text
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect();
+    let bytes = std::fs::read(paths::history_file()).unwrap_or_default();
+    let entries = tablet_core::model::read_history(&bytes);
     if entries.is_empty() {
         println!("Nothing has happened yet.");
     }
@@ -1078,7 +1119,7 @@ fn history(count: usize) -> Result<i32> {
             } else {
                 &e.profile
             },
-            e.what,
+            tablet_core::text::happened(&e.what),
             e.detail
         );
     }
@@ -1204,21 +1245,29 @@ fn doctor_client(cfg: &Config) -> bool {
         }
     }
     if cfg.profiles.iter().any(|p| p.apply_dns) {
-        let rule = [
-            "/etc/polkit-1/rules.d/50-tablet.rules",
-            "/usr/share/polkit-1/rules.d/50-tablet.rules",
-        ]
-        .iter()
-        .any(|p| std::path::Path::new(p).exists());
-        report(
-            Some(rule),
-            "polkit rule",
-            if rule {
-                "installed: Tablet may set the tunnel's DNS"
-            } else {
-                "apply_dns is on but packaging/polkit/50-tablet.rules is not installed"
-            },
-        );
+        let found = |dir: &str| {
+            std::path::Path::new(dir)
+                .join("50-tablet.rules")
+                .try_exists()
+        };
+        let looked = [
+            found("/etc/polkit-1/rules.d"),
+            found("/usr/share/polkit-1/rules.d"),
+        ];
+        let (ok, text) = if looked.iter().any(|l| matches!(l, Ok(true))) {
+            (Some(true), "installed: Tablet may set the tunnel's DNS")
+        } else if looked.iter().any(|l| l.is_err()) {
+            (
+                None,
+                "only root may look in /etc/polkit-1/rules.d; `sudo ls` there shows whether 50-tablet.rules is installed",
+            )
+        } else {
+            (
+                Some(false),
+                "apply_dns is on but packaging/polkit/50-tablet.rules is not installed",
+            )
+        };
+        report(ok, "polkit rule", text);
     }
     failed
 }
@@ -1338,13 +1387,18 @@ fn doctor(repair: bool) -> Result<i32> {
     }
     failed |= doctor_client(&cfg);
     let alive = tablet_core::transport::daemon_alive();
+    let answers = alive && daemon_answers();
+    failed |= alive && !answers;
     report(
-        alive.then_some(true),
+        match (alive, answers) {
+            (false, _) => None,
+            (true, ok) => Some(ok),
+        },
         "daemon",
-        if alive {
-            "running"
-        } else {
-            "not running (`tablet bar` or a command starts it)"
+        match (alive, answers) {
+            (false, _) => "not running (`tablet bar` or a command starts it)",
+            (true, true) => "running",
+            (true, false) => "running, but it does not answer (`tablet restart --force`)",
         },
     );
     doctor_desktop();

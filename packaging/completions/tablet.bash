@@ -18,6 +18,7 @@ _tablet() {
         toggle | show) COMPREPLY=($(compgen -W "--tab --center now checks doctor history" -- "$cur")) ;;
         status) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
         history) COMPREPLY=($(compgen -W "--count" -- "$cur")) ;;
+        restart) COMPREPLY=($(compgen -W "--force" -- "$cur")) ;;
         doctor) COMPREPLY=($(compgen -W "--repair" -- "$cur")) ;;
     esac
 }

@@ -249,12 +249,29 @@ expect "ack disconnects the dead session" '[[ $(phase) == off && $("$tablet" sta
 # A web sign-in.
 mode auth-url; run connect
 expect "a web sign-in pulses amber" '[[ $(phase) == signin ]] && tail -1 "$root/bar.out" | jq -e ".class == [\"signin\",\"pulse\"]"'
-expect "the sign-in page is known" '[[ $("$tablet" status --json | jq -r ".profiles[0].signin_url") == https://login.example.com/* ]]'
+expect "the sign-in page is known" '[[ $("$tablet" status --json | jq -r ".profiles[0].signin_page") == true ]]'
+expect "but not shown" '! "$tablet" status --json | grep -q login.example.com'
+echo "#!/bin/sh" > "$root/opener"; echo "echo \"\$@\" > $root/opened" >> "$root/opener"; chmod +x "$root/opener"
+sed -i "s|^command = .*|&\nopener = \"$root/opener\"|" "$TABLET_CONFIG_DIR/config.toml"
+sleep 1
+run signin
+expect "signin opens it" 'grep -q "^https://login.example.com/auth?state=x$" "$root/opened"'
 expect "the log never has the sign-in URL" '! grep -q "login.example.com" "$TABLET_STATE_DIR/daemon.log"'
 p=$(path)
 $fake ctl status "$p" 2 7
 expect "finishing the sign-in holds it" '[[ $(phase) == held ]]'
 run disconnect
+
+# Nothing a program prints gets a token into the log, or breaks the start.
+mode noisy; run connect
+expect "noisy output does not break a start" '[[ $(phase) == held ]]'
+expect "and leaves no token anywhere" '! grep -rq SECRET "$TABLET_STATE_DIR" && ! "$tablet" status --json | grep -q SECRET'
+run disconnect
+expect "the server's name is nowhere to be seen" '! "$tablet" status --json | grep -q vpn.example.com && ! "$tablet" history | grep -q vpn.example.com'
+mode userpass; run connect
+expect "a password is a sign-in without a page" '[[ $(phase) == signin && $("$tablet" status --json | jq -r ".profiles[0].signin_page") == false ]]'
+run disconnect
+expect "only the user can read the state" '[[ $(stat -c %a "$TABLET_STATE_DIR" "$TABLET_STATE_DIR/daemon.log" "$TABLET_STATE_DIR/history.jsonl" "$TABLET_RUNTIME_DIR" "$TABLET_RUNTIME_DIR/tablet.sock" | xargs) == "700 600 600 700 600" ]]'
 
 # openvpn3 cannot start: the failure says what openvpn3 said.
 mode broken; run connect

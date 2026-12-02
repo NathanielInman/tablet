@@ -1269,7 +1269,7 @@ impl Drawer {
         {
             c.append(&wrapped(r, &["reason", phase_class(p.phase)]));
         }
-        if p.phase == Phase::SignIn && p.signin_url.is_none() {
+        if p.phase == Phase::SignIn && !p.signin_page {
             c.append(&wrapped(
                 &format!(
                     "openvpn3 wants a username, a password, a code or a card, and asks for it in a terminal: {}",

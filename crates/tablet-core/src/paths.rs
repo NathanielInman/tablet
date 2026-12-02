@@ -130,17 +130,77 @@ pub const LOG_MAX: u64 = 1024 * 1024;
 /// bound. Logs are opened each time the daemon or the drawer starts.
 pub fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        private_dir(dir)?;
     }
     if std::fs::metadata(path).is_ok_and(|m| m.len() > LOG_MAX) {
         let mut old = path.as_os_str().to_owned();
         old.push(".1");
         std::fs::rename(path, old)?;
     }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    append(path)
+}
+
+/// Opens a file for appending that only the user may read.
+pub fn append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        opts.mode(0o600);
+        let f = opts.open(path)?;
+        // One an older version made for everyone.
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(f)
+    }
+    #[cfg(not(unix))]
+    opts.open(path)
+}
+
+/// Makes a directory that only the user may enter.
+pub fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)
+}
+
+/// The directory for the socket, made if need be. An error when it is not
+/// this user's own: without `XDG_RUNTIME_DIR` it is in a directory everyone
+/// can write to, where somebody else may have made it first.
+pub fn own_runtime_dir() -> std::io::Result<PathBuf> {
+    let dir = runtime_dir();
+    private_dir(&dir)?;
+    check_own(&dir)?;
+    Ok(dir)
+}
+
+/// Whether `dir` is a directory of this user's that nobody else may enter.
+/// Takes the rights of others away when it is ours and they have some.
+pub fn check_own(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // Not following a link: its target may be anything.
+        let m = std::fs::symlink_metadata(dir)?;
+        // SAFETY: no arguments and no failure.
+        if !m.is_dir() || m.uid() != unsafe { libc::getuid() } {
+            return Err(std::io::Error::other(format!(
+                "{} is not a directory of yours; set XDG_RUNTIME_DIR",
+                dir.display()
+            )));
+        }
+        if m.mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 /// Waybar's config directory.
@@ -199,6 +259,35 @@ mod tests {
             (PathBuf::from("/usr/bin/tablet"), false)
         );
         assert!(!exe_replaced());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_directory_of_ours_will_do() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let root = std::env::temp_dir().join(format!("tablet-own-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("run");
+        private_dir(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        check_own(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700, "others are shut out");
+        // A link to it, a file, nothing, and somebody else's.
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(check_own(&link).is_err());
+        assert!(check_own(&root.join("none")).is_err());
+        let file = root.join("file");
+        append(&file).unwrap();
+        assert_eq!(mode(&file), 0o600);
+        assert!(check_own(&file).is_err());
+        // SAFETY: no arguments and no failure.
+        if unsafe { libc::getuid() } != 0 {
+            assert!(check_own(Path::new("/usr")).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

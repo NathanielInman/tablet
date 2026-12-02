@@ -160,11 +160,8 @@ fn event_line(e: &Event) -> String {
 }
 
 fn load_history() -> Vec<Entry> {
-    let text = std::fs::read_to_string(paths::history_file()).unwrap_or_default();
-    let mut v: Vec<Entry> = text
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect();
+    let bytes = std::fs::read(paths::history_file()).unwrap_or_default();
+    let mut v = tablet_core::model::read_history(&bytes);
     if v.len() > HISTORY_KEEP {
         v.drain(..v.len() - HISTORY_KEEP);
         // Rewrite the file shorter, once, at start.
@@ -179,15 +176,8 @@ fn load_history() -> Vec<Entry> {
 }
 
 fn append_history(e: &Entry) {
-    let _ = std::fs::create_dir_all(paths::state_dir());
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    if let Ok(mut f) = opts.open(paths::history_file())
+    let _ = paths::private_dir(&paths::state_dir());
+    if let Ok(mut f) = paths::append(&paths::history_file())
         && let Ok(line) = serde_json::to_string(e)
     {
         let _ = writeln!(f, "{line}");
@@ -218,8 +208,9 @@ fn load_red() -> Vec<Red> {
 fn keep_red(red: &[Red]) {
     let tmp = paths::red_file().with_extension("tmp");
     let write = || -> std::io::Result<()> {
-        std::fs::create_dir_all(paths::state_dir())?;
-        std::fs::write(&tmp, serde_json::to_string(red)?)?;
+        paths::private_dir(&paths::state_dir())?;
+        let _ = std::fs::remove_file(&tmp);
+        paths::append(&tmp)?.write_all(serde_json::to_string(red)?.as_bytes())?;
         std::fs::rename(&tmp, paths::red_file())
     };
     if let Err(e) = write() {
@@ -845,6 +836,9 @@ fn spawn_start(d: &Shared, profile: &str, id: u64, launch: Launch) -> Result<()>
         ovpn.display()
     );
     let last = Arc::new(Mutex::new(String::new()));
+    // What openvpn3 starts (the browser for the sign-in) keeps these pipes
+    // open long after the CLI is done, and is none of the log's business.
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     for out in [
         child
             .stdout
@@ -858,26 +852,9 @@ fn spawn_start(d: &Shared, profile: &str, id: u64, launch: Launch) -> Result<()>
     .into_iter()
     .flatten()
     {
-        let last = last.clone();
+        let (last, done) = (last.clone(), done.clone());
         let name = profile.to_string();
-        std::thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                // The sign-in URL carries a one-time token: never log it.
-                let shown = match tablet_core::openvpn::find_url(&line) {
-                    Some(u) => line.replace(&u, "<sign-in page>"),
-                    None => line.clone(),
-                };
-                eprintln!("tablet: {name}: openvpn3: {shown}");
-                let t = shown
-                    .trim()
-                    .trim_start_matches("** ERROR **")
-                    .trim()
-                    .to_string();
-                if !t.is_empty() {
-                    *lock(&last) = t;
-                }
-            }
-        });
+        std::thread::spawn(move || follow(out, &name, &last, &done));
     }
     let child = Arc::new(Mutex::new(child));
     {
@@ -917,6 +894,7 @@ fn spawn_start(d: &Shared, profile: &str, id: u64, launch: Launch) -> Result<()>
         };
         // Let the output threads finish their last line.
         std::thread::sleep(Duration::from_millis(100));
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
         let said = lock(&last).clone();
         rescan(&d2);
         let mut st = d2.lock();
@@ -944,6 +922,44 @@ fn spawn_start(d: &Shared, profile: &str, id: u64, launch: Launch) -> Result<()>
         refresh(&d2, &mut st);
     });
     Ok(())
+}
+
+/// Reads a `session-start`'s output to its end (a pipe nobody reads would
+/// kill it), and until it exits keeps its last line and logs it.
+fn follow(
+    out: Box<dyn std::io::Read + Send>,
+    profile: &str,
+    last: &Mutex<String>,
+    done: &std::sync::atomic::AtomicBool,
+) {
+    use std::io::Read;
+    let mut redactor = tablet_core::text::Redactor::default();
+    let mut r = BufReader::new(out);
+    loop {
+        let mut line = vec![];
+        match r
+            .by_ref()
+            .take(tablet_core::transport::LINE_MAX)
+            .read_until(b'\n', &mut line)
+        {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        if done.load(std::sync::atomic::Ordering::Relaxed) {
+            continue;
+        }
+        // Sign-in pages carry one-time tokens: never log them.
+        let shown = redactor.line(&String::from_utf8_lossy(&line));
+        eprintln!("tablet: {profile}: openvpn3: {shown}");
+        let t = shown
+            .trim()
+            .trim_start_matches("** ERROR **")
+            .trim()
+            .to_string();
+        if !t.is_empty() {
+            *lock(last) = t;
+        }
+    }
 }
 
 /// The profile a request names, or the default one.
@@ -1177,21 +1193,12 @@ fn open_with(opener: &str, arg: &str) -> Result<()> {
 }
 
 fn open_signin(d: &Shared, profile: Option<String>) -> Result<String> {
-    let (url, opener, name) = {
+    let (name, url, opener) = {
         let st = d.lock();
-        let waiting =
-            st.m.snap
-                .profiles
-                .iter()
-                .find(|p| p.signin_url.is_some() && profile.as_deref().is_none_or(|n| n == p.name));
-        let Some(p) = waiting else {
+        let Some((name, url)) = st.m.signin_url(profile.as_deref()) else {
             return Err(anyhow!("no sign-in page is waiting"));
         };
-        (
-            p.signin_url.clone().unwrap_or_default(),
-            st.m.cfg.openvpn3.opener.clone(),
-            p.name.clone(),
-        )
+        (name, url, st.m.cfg.openvpn3.opener.clone())
     };
     open_with(&opener, &url)?;
     Ok(format!("opened {name}'s sign-in page"))

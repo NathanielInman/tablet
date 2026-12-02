@@ -269,7 +269,10 @@ impl Model {
         let read = self.begin_read();
         match self.sessions.get_mut(path) {
             Some(s) => {
-                s.status = status;
+                s.status = Status {
+                    message: crate::text::clean(&status.message),
+                    ..status
+                };
                 self.read_at.insert(path.to_string(), read);
                 true
             }
@@ -503,6 +506,9 @@ impl Model {
         }
         self.next_ask += 1;
         a.id = self.next_ask;
+        for text in [&mut a.reason, &mut a.command, &mut a.cwd, &mut a.requester] {
+            *text = crate::text::clean(text);
+        }
         // Connected, only not checked yet: there is nothing to say yes to.
         a.accepted = self.phase(&a.profile) == Phase::Held;
         a.accepted_at = a.at;
@@ -528,6 +534,20 @@ impl Model {
         self.asks.len() < n
     }
 
+    /// The sign-in page a profile waits on, and which profile that is: the
+    /// one named, or the first there is.
+    pub fn signin_url(&self, profile: Option<&str>) -> Option<(String, String)> {
+        self.cfg
+            .profiles
+            .iter()
+            .filter(|p| profile.is_none_or(|n| n == p.name))
+            .find_map(|p| {
+                let before = &self.tracks.get(&p.name)?.before;
+                let url = self.session_of(p, before)?.status.url()?;
+                Some((p.name.clone(), url))
+            })
+    }
+
     /// The profile's phase as of the last refresh.
     pub fn phase(&self, profile: &str) -> Phase {
         self.tracks
@@ -542,6 +562,7 @@ impl Model {
         let mut effects = vec![];
         let profiles = self.cfg.profiles.clone();
         let mut views = vec![];
+        let addresses = self.cfg.drawer.addresses;
         let default = self.cfg.default_profile().map(|p| p.name.clone());
         for p in &profiles {
             // Sessions from before the last connect (ending, or failed) are
@@ -661,14 +682,7 @@ impl Model {
 
             if phase != t.phase {
                 if t.seen
-                    && let Some(e) = history_for(
-                        &p.name,
-                        t.phase,
-                        phase,
-                        reason.as_deref(),
-                        session.as_ref(),
-                        wall,
-                    )
+                    && let Some(e) = history_for(&p.name, t.phase, phase, reason.as_deref(), wall)
                 {
                     effects.push(Effect::History(e.clone()));
                     self.history.push(e);
@@ -714,8 +728,8 @@ impl Model {
                 since: t.since,
                 connected_at: if phase.up() { t.connected_at } else { None },
                 reason,
-                signin_url: session.as_ref().and_then(|s| s.status.url()),
-                session,
+                signin_page: session.as_ref().is_some_and(|s| s.status.url().is_some()),
+                session: session.as_ref().map(|s| s.shown(addresses)),
                 checks: t.checks.clone(),
                 silent_for: t.silence.silent_for(now).filter(|s| *s >= 15.0),
                 busy,
@@ -753,7 +767,7 @@ impl Model {
             .sessions
             .values()
             .filter(|s| s.profile.is_none())
-            .cloned()
+            .map(|s| s.shown(addresses))
             .collect();
         let keep = self.history.len().saturating_sub(HISTORY_SHOWN);
         let mut snap = Snapshot {
@@ -961,14 +975,13 @@ fn history_for(
     from: Phase,
     to: Phase,
     reason: Option<&str>,
-    s: Option<&Session>,
     now: f64,
 ) -> Option<Entry> {
-    let server = s.map(|s| s.server.clone()).unwrap_or_default();
+    // Never the server: history is shown on screens it must not be on.
     let (what, detail) = match (from, to) {
-        (Phase::Reconnecting, Phase::Held) => ("reconnected", server),
+        (Phase::Reconnecting, Phase::Held) => ("reconnected", String::new()),
         (Phase::Stale, Phase::Held) => ("recovered", "the tunnel answers again".to_string()),
-        (_, Phase::Held) => ("connected", server),
+        (_, Phase::Held) => ("connected", String::new()),
         (_, Phase::Stale) => ("stale", reason.unwrap_or_default().to_string()),
         (Phase::Held | Phase::Stale, Phase::Reconnecting) => {
             ("reconnecting", reason.unwrap_or_default().to_string())
@@ -1115,10 +1128,14 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         assert_eq!(phase(&m), Phase::SignIn);
         assert_eq!(whats(&e), vec!["signin"]);
         assert_eq!(m.snap.lamp, "signin");
+        assert!(m.snap.profile("work").unwrap().signin_page);
         assert_eq!(
-            m.snap.profile("work").unwrap().signin_url.as_deref(),
-            Some("https://login.example.com/x")
+            m.signin_url(None),
+            Some(("work".into(), "https://login.example.com/x".into()))
         );
+        assert_eq!(m.signin_url(Some("lab")), None);
+        let json = serde_json::to_string(&m.snap).unwrap();
+        assert!(!json.contains("login.example.com"), "{json}");
         assert!(m.status(
             "/s/1",
             Status {
@@ -2113,6 +2130,21 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
             None,
             "the old red is not its"
         );
+    }
+
+    #[test]
+    fn what_a_request_says_is_one_line() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        m.ask(Ask {
+            profile: "work".into(),
+            reason: "nexus\nwork: held 3h".into(),
+            command: "x\x1b[2J".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        m.refresh(0.0);
+        assert_eq!(m.snap.asks[0].reason, "nexus work: held 3h");
+        assert!(!m.snap.asks[0].command.contains('\x1b'));
     }
 
     #[test]

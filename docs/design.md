@@ -72,7 +72,11 @@ On Windows the config lives in `%APPDATA%\tablet`, state in
 `%LOCALAPPDATA%\tablet\run`. macOS keeps the XDG layout above, with the
 runtime directory under `$TMPDIR` when `XDG_RUNTIME_DIR` is unset.
 
-The runtime directory is mode 0700 and the socket 0600. Windows has no Unix
+The runtime directory is mode 0700 and the socket 0600, the state directory
+0700 and its files 0600. Daemon and clients refuse a runtime directory that
+is not this user's own (without `XDG_RUNTIME_DIR` it is in `/tmp`, where
+somebody else may have made it). The lock file holds the daemon's process
+id. Windows has no Unix
 socket in std: the daemon listens on a random localhost TCP port and writes
 `<port> <token>` to `tablet.port` in the runtime directory; a client's first
 line is `AUTH <token>`, and a connection without it is closed. The daemon
@@ -141,8 +145,9 @@ was last known of it, and a scan that fails altogether changes nothing.
 Act:
 
 - **Connect**: `<openvpn3.command> session-start --config <ovpn>`, stdin
-  closed, its output read line by line into the daemon log (any URL in a
-  line replaced by `<sign-in page>`), stopped after
+  closed, its output read line by line into the daemon log until it exits
+  (every word with a URL in it replaced by `<sign-in page>`, whatever the
+  scheme), stopped after
   `openvpn3.start_timeout` seconds. openvpn3 opens the web sign-in page
   itself. The CLI exits once the session runs in the background; a
   non-zero exit with no session to show for it fails the profile with the
@@ -464,9 +469,15 @@ subscribed, the daemon starts `tablet-board` (next to `tablet`, else on
 The snapshot (`tablet status --json`) is `version`, `now`, `lamp`, `word`,
 `profiles` (each `name`, `default`, `ovpn`, `phase`, `since`,
 `connected_at`, `reason`, `session`, `checks`, `health`, `usable`,
-`silent_for`, `signin_url` and `busy`), `others` (sessions without a profile), `asks`, `doctor`,
+`silent_for`, `signin_page` and `busy`), `others` (sessions without a profile), `asks`, `doctor`,
 `history` (newest first, at most 40), `openvpn3` (the session manager is
 running) and `config_error`. Times are Unix seconds.
+
+A snapshot is for anyone who may read it: it never holds a sign-in page's
+address (only the daemon has it, and opens it), and the server's name,
+address and port only with `drawer.addresses`. History never has them. Text
+from outside (a server's messages, a request's reason and command) is made
+one line without control characters where it comes in.
 
 ## Config keys
 
@@ -498,7 +509,7 @@ running) and `config_error`. Times are Unix seconds.
 | `drawer.width` | `400` | Panel width in logical pixels |
 | `drawer.max_height` | `0.85` | Largest height as a fraction of the monitor |
 | `drawer.gap` | `8` | Gap between the bar and the panel |
-| `drawer.addresses` | `false` | Show the server's address and port |
+| `drawer.addresses` | `false` | Show the server's name, address and port, in the drawer and the CLI |
 | `theme.from` | `"waybar"` | `waybar` or `none` |
 | `theme.accent` | none | Overrides the accent color |
 | `theme.font` | none | Overrides the font family |

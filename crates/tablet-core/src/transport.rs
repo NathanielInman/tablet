@@ -34,6 +34,10 @@ pub fn connect_with(timeout: Option<Duration>) -> Result<Stream> {
 
 #[cfg(unix)]
 fn open(path: &std::path::Path) -> Result<Stream> {
+    // An impostor's socket would be believed about the VPN.
+    if let Some(dir) = path.parent() {
+        crate::paths::check_own(dir)?;
+    }
     Ok(Stream::connect(path)?)
 }
 
@@ -120,6 +124,15 @@ impl Guard {
     }
 }
 
+/// The process that says it holds the lock.
+pub fn holder() -> Option<u32> {
+    std::fs::read_to_string(crate::paths::lock_path())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 pub struct Listener {
     #[cfg(unix)]
     inner: std::os::unix::net::UnixListener,
@@ -132,23 +145,24 @@ pub struct Listener {
 
 impl Listener {
     pub fn bind() -> Result<Listener> {
-        let dir = crate::paths::runtime_dir();
-        std::fs::create_dir_all(&dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        }
+        crate::paths::own_runtime_dir()?;
         let path = endpoint();
-        let lock = std::fs::OpenOptions::new()
+        let mut lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
+            .read(true)
             .write(true)
             .open(crate::paths::lock_path())?;
         // Two daemons started at once (the bar and the art module) must not
         // both bind: the second would unlink the first one's socket.
         if lock.try_lock().is_err() {
             return Err(AlreadyRunning(path).into());
+        }
+        // Who holds it, for `tablet restart --force`.
+        {
+            use std::io::Write;
+            let _ = lock.set_len(0);
+            let _ = write!(lock, "{}", std::process::id());
         }
         let _ = std::fs::remove_file(&path);
         #[cfg(unix)]

@@ -36,3 +36,4 @@ complete -c tablet -n "__fish_seen_subcommand_from toggle show" -l center -d 'op
 complete -c tablet -n "__fish_seen_subcommand_from status" -l json -d 'print the snapshot as JSON'
 complete -c tablet -n "__fish_seen_subcommand_from history" -l count -r -d 'how many entries'
 complete -c tablet -n "__fish_seen_subcommand_from doctor" -l repair -d 'run doctor.repair'
+complete -c tablet -n "__fish_seen_subcommand_from restart" -l force -d 'end a daemon that does not answer'

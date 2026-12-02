@@ -113,8 +113,11 @@ Starts the daemon if it is not running.
 Run the daemon in the foreground.
 Exits 75 when another daemon is already running.
 .TP
-.B restart
+.BR restart " [" \-\-force ]
 Restart the daemon; the drawer starts on the next click.
+With
+.B \-\-force
+one that does not answer is ended first.
 .TP
 .BR help " [" \fIcommand\fP ]
 The usage, or one command's part of it, as with

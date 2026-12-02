@@ -8,6 +8,61 @@ pub fn escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Text from outside (a server, a program that asks, openvpn3's output) on
+/// one line and with nothing a terminal would act on: control characters and
+/// the marks that turn text around become spaces.
+pub fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            c if c.is_control() => ' ',
+            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => ' ',
+            c => c,
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// What stands in for a URL wherever one might be read by someone else.
+pub const HIDDEN: &str = "<sign-in page>";
+
+/// Replaces every URL, whatever its scheme, with [`HIDDEN`]: sign-in pages
+/// carry one-time tokens. Takes whole words, and words with a query even when
+/// they have no scheme, since it is the query that has the token.
+pub fn redact(s: &str) -> String {
+    s.split(' ')
+        .map(|w| {
+            let query = w
+                .split_once('?')
+                .is_some_and(|(before, q)| before.contains('.') && q.contains('='));
+            if w.contains("://") || query {
+                HIDDEN
+            } else {
+                w
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Redacts a program's output a line at a time, following a URL that a line
+/// break split.
+#[derive(Debug, Default)]
+pub struct Redactor {
+    /// The last line ended in a URL.
+    open: bool,
+}
+
+impl Redactor {
+    pub fn line(&mut self, line: &str) -> String {
+        let line = clean(line);
+        let out = redact(&line);
+        let rest = self.open && !line.is_empty() && !line.contains(' ') && line.len() > 8;
+        self.open = rest || out.ends_with(HIDDEN);
+        if rest { HIDDEN.into() } else { out }
+    }
+}
+
 /// A history entry's kind, as the drawer and the CLI say it.
 pub fn happened(what: &str) -> &str {
     match what {
@@ -170,6 +225,46 @@ mod tests {
         assert_eq!(bytes(1_522_947.0), "1.5 MB");
         assert_eq!(bytes(312_000_000.0), "312 MB");
         assert_eq!(rate(84_000.0), "84 kB/s");
+    }
+
+    #[test]
+    fn nothing_a_terminal_would_act_on() {
+        assert_eq!(clean("a\x1b]0;PWNED\x07b"), "a ]0;PWNED b");
+        assert_eq!(clean("held\nwork: held 3h"), "held work: held 3h");
+        assert_eq!(clean("a\u{202e}b"), "a b");
+        assert_eq!(clean("pr\u{e9}cis"), "pr\u{e9}cis");
+    }
+
+    #[test]
+    fn urls_never_show() {
+        for s in [
+            "Open https://login.example.com/a?code=SECRET or HTTPS://login.example.com/b?code=SECRET",
+            "'https://login.example.com/c?x=\"1\"&code=SECRET'",
+            "openvpn://import/SECRET",
+            "login.example.com/auth?state=SECRET",
+            "go to (Http://login.example.com/SECRET)",
+        ] {
+            let r = redact(s);
+            assert!(!r.contains("SECRET"), "{r}");
+            assert!(r.contains(HIDDEN), "{r}");
+        }
+        let plain = "Session path: /net/openvpn/v3/sessions/abc (is it up?)";
+        assert_eq!(redact(plain), plain);
+        // Wrapped in the middle of the token.
+        let mut r = Redactor::default();
+        let all: String = [
+            "Open https://login.example.com/auth?state=SEC",
+            "RETSECRETSECRETSECRET",
+            "MORESECRET12345",
+            "Session started.",
+        ]
+        .iter()
+        .map(|l| r.line(l) + "\n")
+        .collect();
+        assert!(
+            !all.contains("SECRET") && all.contains("Session started."),
+            "{all}"
+        );
     }
 
     #[test]

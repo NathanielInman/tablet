@@ -255,7 +255,7 @@ tablet history [--count <n>]      what happened, newest first
 tablet doctor [--repair]          check openvpn3, the config and the bar
 tablet toggle | show | hide       the drawer (--tab checks opens it there)
 tablet bar                        the waybar module
-tablet daemon | restart
+tablet daemon | restart [--force]
 ```
 
 `man tablet` has the details; completions for bash, zsh and fish are in
@@ -298,9 +298,9 @@ and `/proc`; it runs no programs.
 between them, the protocol, every config key and why it works the way it
 does.
 
-Sign-in URLs carry one-time tokens, so the daemon never writes them to its
-log, and the drawer hides the server's address unless `drawer.addresses` is
-on.
+Sign-in URLs carry one-time tokens, so the daemon keeps them to itself: they
+are in no log, no history and no `tablet status --json`. The server's name
+and address show nowhere unless `drawer.addresses` is on.
 
 ## License
 

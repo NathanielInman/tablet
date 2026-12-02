@@ -88,7 +88,7 @@ pub fn buttons(p: &ProfileView, primary: Option<&Action>, terminal: bool) -> Vec
     if let Some(a) = profile_action(p) {
         add(&a.label, Act::Send(a.request), !ending);
     }
-    if p.phase == Phase::SignIn && p.signin_url.is_none() {
+    if p.phase == Phase::SignIn && !p.signin_page {
         if terminal {
             add(
                 "Answer in a terminal",
@@ -157,7 +157,7 @@ pub fn headline(p: &ProfileView, now: f64) -> Option<String> {
     Some(match p.phase {
         Phase::Off => return None,
         Phase::Held => format!("held {}", for_(p.connected_at.unwrap_or(p.since))),
-        Phase::SignIn if p.signin_url.is_some() => "sign in to go on".into(),
+        Phase::SignIn if p.signin_page => "sign in to go on".into(),
         Phase::SignIn => "openvpn3 is asking".into(),
         Phase::Failed | Phase::Dropped => {
             format!("{} {} ago", p.phase.label(), for_(p.since))
@@ -258,7 +258,7 @@ pub fn profile_action(p: &ProfileView) -> Option<Action> {
             short: "reconnect",
             request: Request::Reconnect { profile },
         }),
-        Phase::SignIn if p.signin_url.is_some() => Some(Action {
+        Phase::SignIn if p.signin_page => Some(Action {
             label: "Open sign-in".into(),
             short: "open sign-in",
             request: Request::OpenSignIn { profile },
@@ -360,7 +360,7 @@ mod tests {
         );
         s.asks[0].accepted = true;
         s.profiles[0].phase = Phase::SignIn;
-        s.profiles[0].signin_url = Some("https://login.example.com".into());
+        s.profiles[0].signin_page = true;
         assert_eq!(primary(&s).unwrap().short, "open sign-in");
     }
 

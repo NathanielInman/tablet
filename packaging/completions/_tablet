@@ -42,6 +42,7 @@ _tablet() {
         toggle|show) _arguments '--tab[the tab to open on]:tab:(now checks doctor history)' '--center[open centered]' ;;
         status) _arguments '--json[print the snapshot as JSON]' ;;
         history) _arguments '--count[how many entries]:count' ;;
+        restart) _arguments '--force[end a daemon that does not answer]' ;;
         doctor) _arguments '--repair[run doctor.repair]' ;;
     esac
 }

@@ -310,7 +310,8 @@ impl Status {
     /// One line for the drawer: what openvpn3 said, in words.
     pub fn describe(&self) -> String {
         use minor::*;
-        let said = self.message.trim();
+        let said = crate::text::redact(self.message.trim());
+        let said = said.trim();
         let base = match self.minor {
             CONN_CONNECTED => "connected",
             CONN_AUTH_FAILED => "the server refused the sign-in",
@@ -330,7 +331,7 @@ impl Status {
             _ => "starting",
         };
         // A URL is the sign-in page, not something to show in a sentence.
-        if said.is_empty() || self.minor == SESS_AUTH_URL || said.starts_with("http") {
+        if said.is_empty() || self.minor == SESS_AUTH_URL || said == crate::text::HIDDEN {
             base.to_string()
         } else {
             format!("{base}: {said}")
@@ -340,7 +341,11 @@ impl Status {
 
 /// The first http(s) URL in a message.
 pub fn find_url(s: &str) -> Option<String> {
-    let i = s.find("https://").or_else(|| s.find("http://"))?;
+    let lower = s.to_ascii_lowercase();
+    let i = [lower.find("https://"), lower.find("http://")]
+        .into_iter()
+        .flatten()
+        .min()?;
     let url: String = s[i..]
         .chars()
         .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '<' | '>'))
@@ -383,8 +388,8 @@ impl Session {
         let s = |k: &str| {
             p.get(k)
                 .and_then(Value::as_str)
+                .map(crate::text::clean)
                 .unwrap_or_default()
-                .to_string()
         };
         let status = p
             .get("status")
@@ -393,7 +398,7 @@ impl Session {
             .map(|l| Status {
                 major: l[0].as_u64().unwrap_or_default() as u32,
                 minor: l[1].as_u64().unwrap_or_default() as u32,
-                message: l[2].as_str().unwrap_or_default().to_string(),
+                message: crate::text::clean(l[2].as_str().unwrap_or_default()),
             })
             .unwrap_or_default();
         let transport = p
@@ -429,6 +434,21 @@ impl Session {
             owner: p.get("owner").and_then(Value::as_u64).map(|o| o as u32),
             profile: None,
         }
+    }
+
+    /// As others may see it: without the sign-in page, and without the
+    /// server's address unless `addresses`.
+    pub fn shown(&self, addresses: bool) -> Session {
+        let mut s = self.clone();
+        s.status.message = crate::text::redact(&s.status.message);
+        if !addresses {
+            s.server.clear();
+            if let Some((_, host, port)) = &mut s.transport {
+                host.clear();
+                *port = 0;
+            }
+        }
+        s
     }
 
     pub fn stat(&self, name: &str) -> i64 {
@@ -569,6 +589,30 @@ mod tests {
             Some("https://x.example.com/a")
         );
         assert_eq!(find_url("nothing here"), None);
+        assert_eq!(
+            find_url("HTTP://a.example.com/x then https://b.example.com").as_deref(),
+            Some("HTTP://a.example.com/x")
+        );
+        let challenge = Status {
+            major: 3,
+            minor: minor::SESS_AUTH_CHALLENGE,
+            message: "Go to https://login.example.com/?code=SECRET and enter 12".into(),
+        };
+        assert_eq!(
+            challenge.describe(),
+            "waiting for a challenge answer: Go to <sign-in page> and enter 12"
+        );
+        let shown = Session {
+            server: "vpn.example.com".into(),
+            transport: Some(("udp".into(), "198.51.100.7".into(), 1194)),
+            status: challenge,
+            ..Default::default()
+        }
+        .shown(false);
+        let json = serde_json::to_string(&shown).unwrap();
+        for hidden in ["SECRET", "vpn.example.com", "198.51.100.7", "1194"] {
+            assert!(!json.contains(hidden), "{json}");
+        }
         let failed = Status {
             major: 2,
             minor: minor::CONN_FAILED,

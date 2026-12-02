@@ -102,8 +102,9 @@ pub struct ProfileView {
     pub usable: bool,
     /// Seconds the server has been silent while bytes went out.
     pub silent_for: Option<f64>,
-    /// The web sign-in page openvpn3 is waiting on.
-    pub signin_url: Option<String>,
+    /// openvpn3 is waiting on a web sign-in. The page's address carries a
+    /// one-time token, so only the daemon has it.
+    pub signin_page: bool,
     /// What Tablet is doing for it right now: `connecting`,
     /// `disconnecting`, `checking`.
     pub busy: Option<String>,
@@ -156,6 +157,23 @@ pub struct Entry {
     pub detail: String,
 }
 
+/// The history file's entries, oldest first. A line that cannot be read
+/// costs that line only. Older versions wrote the server's name with a
+/// connect; it is left out.
+pub fn read_history(bytes: &[u8]) -> Vec<Entry> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Entry>(l).ok())
+        .map(|mut e| {
+            if matches!(e.what.as_str(), "connected" | "reconnected") {
+                e.detail.clear();
+            }
+            e.detail = crate::text::clean(&crate::text::redact(&e.detail));
+            e
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct Snapshot {
@@ -190,5 +208,20 @@ impl Snapshot {
             .iter()
             .find(|p| p.default)
             .or_else(|| self.profiles.first())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_survives_a_bad_line() {
+        let mut bytes = b"{\"at\":1,\"profile\":\"work\",\"what\":\"connected\",\"detail\":\"vpn.example.com\"}\n\xff\xfe\n{half\n".to_vec();
+        bytes.extend(b"{\"at\":2,\"profile\":\"work\",\"what\":\"failed\",\"detail\":\"\\u001b[2Jno https://x.example.com/?a=1\"}\n");
+        let h = read_history(&bytes);
+        assert_eq!(h.len(), 2);
+        assert_eq!(h[0].detail, "");
+        assert_eq!(h[1].detail, "[2Jno <sign-in page>");
     }
 }

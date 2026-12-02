@@ -17,6 +17,9 @@ After=graphical-session.target
 ExecStart=/usr/bin/tablet daemon
 # Back after a crash, and after an upgrade or `tablet restart` retires the
 # old daemon (exit 0).
+# The sign-in browser, a repair and a running session-start are the daemon's
+# children, and go on when it is replaced.
+KillMode=process
 Restart=always
 RestartSec=2
 # 75: another daemon (one the bar, a click or `tablet restart` started)

@@ -204,10 +204,18 @@ pub fn request_within(req: &Request, timeout: Duration) -> Result<Reply> {
 /// Sends one request and reads one reply, with the friendly error when the
 /// daemon is not running.
 pub fn request(req: &Request) -> Result<Reply> {
-    let s = crate::transport::connect()?;
-    s.set_read_timeout(Some(Duration::from_secs(30)))?;
-    s.set_write_timeout(Some(Duration::from_secs(5)))?;
-    exchange(s, req)
+    // These wait for openvpn3, probes or libraries; the rest is memory work.
+    let patience = match req {
+        Request::Check { .. }
+        | Request::Connect { .. }
+        | Request::Disconnect { .. }
+        | Request::Reconnect { .. }
+        | Request::Ack { .. }
+        | Request::Answer { .. }
+        | Request::Doctor => 90,
+        _ => 5,
+    };
+    request_for(req, Duration::from_secs(patience))
 }
 
 /// Sends one request and waits up to `timeout` for its reply (an agent's
@@ -225,7 +233,21 @@ fn exchange(mut s: crate::transport::Stream, req: &Request) -> Result<Reply> {
     s.write_all(line.as_bytes())?;
     let mut reader = BufReader::new(s);
     let mut out = String::new();
-    reader.read_line(&mut out)?;
+    match reader.read_line(&mut out) {
+        Ok(0) => return Err(anyhow!("the Tablet daemon went away")),
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            return Err(anyhow!(
+                "the Tablet daemon does not answer (`tablet restart --force` ends it)"
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    }
     serde_json::from_str(&out).map_err(|e| anyhow!("bad reply from daemon: {e}"))
 }
 
