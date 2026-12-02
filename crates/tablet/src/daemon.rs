@@ -485,8 +485,11 @@ fn watcher(d: Shared) {
                     .map(|p| p.name.clone())
                     .collect();
             for p in up {
+                // Until then nobody knows.
+                st.m.unchecked(&p);
                 st.due.insert(p, Instant::now() + FIRST_CHECK);
             }
+            refresh(&d, &mut st);
             d.cv.notify_all();
         }
         let busy = {
@@ -507,7 +510,7 @@ fn watcher(d: Shared) {
 /// Runs one profile's checks: its probes in parallel, then its DNS. Call
 /// it on a helper thread.
 fn run_checks(d: &Shared, profile: &str) -> Option<Report> {
-    let (p, device, timeout) = {
+    let (p, session, device, timeout) = {
         let mut st = d.lock();
         let p = st.m.cfg.profile(profile)?.clone();
         let device =
@@ -516,10 +519,10 @@ fn run_checks(d: &Shared, profile: &str) -> Option<Report> {
                 .and_then(|v| v.session.as_ref())
                 .map(|s| s.device.clone())
                 .unwrap_or_default();
-        let timeout = Duration::from_secs(st.m.cfg.checks.timeout.max(1));
-        st.m.checking(profile, true);
+        let timeout = Duration::from_secs(st.m.cfg.checks.timeout);
+        let session = st.m.checking(profile);
         refresh(d, &mut st);
-        (p, device, timeout)
+        (p, session, device, timeout)
     };
     let handles: Vec<_> = p
         .probes
@@ -531,32 +534,44 @@ fn run_checks(d: &Shared, profile: &str) -> Option<Report> {
     let mut r = Report {
         at: now(),
         probes,
+        // An interface that is not here (yet) proves nothing about a route.
+        device: if checks::is_interface(&device) {
+            device.clone()
+        } else {
+            String::new()
+        },
+        offline: checks::offline(),
         ..Default::default()
     };
     if !device.is_empty() {
-        r.dns = d.driver.link_dns(&device);
-        if let Some(dns) = &r.dns {
-            r.dns_missing = dns.missing(&p.dns, &p.zones);
-            if p.apply_dns && !r.dns_missing.is_empty() {
-                match d.driver.set_link_dns(&device, &p.dns, &p.zones) {
-                    Ok(()) => {
-                        r.dns_applied = true;
-                        r.dns = d.driver.link_dns(&device);
-                        r.dns_missing = r
-                            .dns
-                            .as_ref()
-                            .map(|x| x.missing(&p.dns, &p.zones))
-                            .unwrap_or_default();
-                    }
-                    Err(e) => r.dns_error = Some(format!("{e:#}")),
+        check_dns(d, &p, &device, &mut r);
+    }
+    let mut st = d.lock();
+    st.m.checked(profile, session.as_deref(), r.clone());
+    refresh(d, &mut st);
+    Some(r)
+}
+
+/// The DNS half of a check.
+fn check_dns(d: &Shared, p: &tablet_core::config::Profile, device: &str, r: &mut Report) {
+    r.dns = d.driver.link_dns(device);
+    if let Some(dns) = &r.dns {
+        r.dns_missing = dns.missing(&p.dns, &p.zones);
+        if p.apply_dns && !r.dns_missing.is_empty() {
+            match d.driver.set_link_dns(device, &p.dns, &p.zones) {
+                Ok(()) => {
+                    r.dns_applied = true;
+                    r.dns = d.driver.link_dns(device);
+                    r.dns_missing = r
+                        .dns
+                        .as_ref()
+                        .map(|x| x.missing(&p.dns, &p.zones))
+                        .unwrap_or_default();
                 }
+                Err(e) => r.dns_error = Some(format!("{e:#}")),
             }
         }
     }
-    let mut st = d.lock();
-    st.m.checked(profile, r.clone());
-    refresh(d, &mut st);
-    Some(r)
 }
 
 /// Runs checks when they are due: a few seconds after a tunnel comes up,
@@ -601,7 +616,10 @@ fn checker(d: Shared) {
             let mut st = d.lock();
             if st.m.phase(&p).up() {
                 let every = st.m.cfg.checks.every;
-                let next = if st.m.fails(&p) > 0 {
+                let shaky = st.m.snap.profile(&p).is_some_and(|v| {
+                    v.health == checks::Health::Failing || v.phase == Phase::Stale
+                });
+                let next = if shaky {
                     Some(RECHECK)
                 } else if every > 0 {
                     Some(Duration::from_secs(every))
@@ -1198,7 +1216,7 @@ fn ask(d: &Shared, a: Ask, timeout: Duration, client: &Stream) -> Reply {
         if st.m.cfg.profile(&profile).is_none() {
             return Reply::err(no_profile(&st.m.cfg, &profile));
         }
-        if st.m.phase(&profile) == Phase::Held {
+        if st.m.snap.profile(&profile).is_some_and(|v| v.usable) {
             return Reply::said(format!("{profile} is connected"));
         }
         let id = match st.m.ask(a) {
@@ -1324,7 +1342,7 @@ fn to_board(st: &mut State, ev: Event) {
         .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
     {
         st.board_started = Some(Instant::now());
-        spawn_board();
+        std::thread::spawn(spawn_board);
     }
 }
 
@@ -1434,6 +1452,17 @@ fn handle(d: Shared, stream: Stream, guard: Guard) {
             Request::Ack { profile } => result(ack(&d, profile)),
             Request::OpenSignIn { profile } => result(open_signin(&d, profile)),
             Request::Check { profile } => {
+                let known = match &profile {
+                    Some(p) => pick(&d.lock(), Some(p.clone())).map(|_| ()),
+                    None => Ok(()),
+                };
+                if let Err(e) = known {
+                    let reply = serde_json::to_string(&result(Err(e))).unwrap_or_default();
+                    if !send_line(&mut writer, &reply) {
+                        return;
+                    }
+                    continue;
+                }
                 rescan(&d);
                 let names: Vec<String> = {
                     let st = d.lock();

@@ -9,8 +9,10 @@ tablet \- the VPN lamp for waybar, around openvpn3
 .B tablet
 follows every openvpn3 session on the system bus and shows one lamp in a
 waybar module: dim while nothing is connected, frost while a tunnel is held
-and its checks pass, amber while it connects, waits on a sign\-in or an
-agent's request, and red when it is stale, failed or dropped.
+and a probe answered through it, plain while one is held with nothing to
+prove it works, amber while it connects, waits on a sign\-in or an agent's
+request, or a check finds fault with it, orange when it is stale, and red
+when it failed or dropped.
 A held tunnel is checked: the hosts a profile names must answer, the
 tunnel's DNS must have the profile's resolvers and zones, and the server
 must keep sending.
@@ -52,7 +54,7 @@ Open the sign\-in page openvpn3 is waiting on again.
 .TP
 .BI check " \fR[\fPprofile\fR]\fP"
 Check now and print each probe, the DNS and the traffic counters.
-Exits 75 when a tunnel does not work.
+Exits 75 when a tunnel does not work, or nothing is connected.
 .TP
 .BI why " host\fR|\fPurl"
 Say which profile a host needs (by the profiles'
@@ -60,11 +62,12 @@ Say which profile a host needs (by the profiles'
 and
 .B outside
 lists) and whether it is up.
-Exits 75 when the profile it needs is not held, so an agent can tell a
-dropped tunnel from a broken service.
+A connected one is checked on the spot.
+Exits 75 when the VPN, or this machine's network, is why the host would
+fail, so an agent can tell a dropped tunnel from a broken service.
 .TP
 .BI need " \fR[\fPprofile\fR] [\fP\-\-reason text\fR] [\fP\-\-timeout secs\fR]\fP \-\- command\fR...\fP"
-Run a command once the profile is connected.
+Run a command once the profile is connected and its checks pass.
 When it is not, the lamp turns amber and the drawer shows the request,
 the command, its directory and the reason; nothing connects until you
 click Connect.
@@ -131,7 +134,7 @@ Print the version.
 .fi
 .PP
 Classes:
-.BR off ", " held ", " degraded ", " connecting ", " signin ", " asking ,
+.BR off ", " held ", " unchecked ", " degraded ", " connecting ", " signin ", " asking ,
 .BR stale ", " failed ", " dropped ", " broken ", " offline ,
 and
 .B pulse

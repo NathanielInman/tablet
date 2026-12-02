@@ -9,7 +9,7 @@ this is the spec.
 ## Goals
 
 1. **A lamp that tells the truth.** Frost only while a tunnel is connected
-   and its checks pass. Anything else says what it is.
+   and a probe has answered through it. Anything else says what it is.
 2. **Catch the tunnel that looks fine.** openvpn3 can report connected for a
    session the server stopped answering. Probes and openvpn3's own counters
    catch it: that is **stale**.
@@ -184,7 +184,7 @@ path) or the profile's name, and the session's owner is this user. That is
 worked out where the session is read, never under the lock: it may ask a
 file system that hangs. A connected owned session counts, else the
 newest. Sessions no
-profile owns are listed apart and count only toward a frost lamp.
+profile owns are listed apart and light the lamp `unchecked` at most.
 
 Each refresh derives every profile's **phase** from its session and the
 daemon's memory, in this order:
@@ -195,15 +195,26 @@ daemon's memory, in this order:
 | `starting` | A connect is running with no session yet, or the session is starting |
 | `signin` | The session waits on a web sign-in or other input |
 | `held` | Connected, and not stale |
-| `stale` | Connected, but every probe failed in the last two checks in a row, or the server has sent nothing for `checks.silence` seconds while `BYTES_OUT` grew |
+| `stale` | Connected, but every probe failed in the last two checks in a row (while this machine had a network), or the server has sent nothing for `checks.silence` seconds since `BYTES_OUT` first grew |
 | `reconnecting` | Was connected and is reconnecting, or paused |
 | `failed` | The session failed or ended before it ever connected, starting and reconnecting together took longer than `checks.grace`, or the connect failed before it had a session. Stays until you act or it connects |
 | `dropped` | A session that had been up ended or vanished without being asked to. Stays until you act or it is up again |
 
-**Silence** compares openvpn3's `BYTES_IN` and `BYTES_OUT` across reads:
-the time since `BYTES_IN` last grew counts only while `BYTES_OUT` grew in
-the meantime (an idle tunnel to a server without keepalives is not dead).
-Counters that go backwards start over.
+**Silence** compares openvpn3's `BYTES_IN` and `BYTES_OUT` across reads of
+the session that counts: it is the time since the first byte out that
+nothing has come back since. An idle tunnel to a server without keepalives
+is not dead, however long it has been idle. Counters that go backwards start
+over.
+
+**Health** says how a held tunnel is by its last check since it connected:
+`unchecked` (none yet, or no probes to prove anything with), `good`,
+`offline` (a probe failed while this machine had no default route),
+`failing` (every probe failed, once), `partial` (some failed), `bypassed`
+(every probe answered, none of them through the tunnel's interface) or `dns`
+(the link is missing something). A tunnel is **usable**, which is what
+`need` waits for, when it is held and its check says it works: not `failing`
+or `offline`, and checked at all when it has probes. Reconnecting and a
+resume from suspend put a tunnel back to `unchecked`.
 
 **Red stays red** until you reconnect or dismiss it, or the tunnel is up
 again by itself. A session that fails and is then removed keeps its first
@@ -225,9 +236,11 @@ A check of a profile, on a helper thread:
 
 1. Every probe at once: the host is resolved through the system resolver
    on a thread abandoned after `checks.timeout` seconds, then a TCP connect
-   to up to three of its addresses within what is left. A connect or a
+   to up to three of its addresses, sharing what is left. A connect or a
    refusal is ok (something answered); a timeout, an unreachable network or
-   no address is a failure.
+   no address is a failure. The interface it goes out of is the one that has
+   the source address the system picks for it; when that is not the
+   tunnel's, the probe answers without proving anything.
 2. When the session has a device: the link's `DNS`, `Domains` and
    `DefaultRoute` from systemd-resolved (`GetLink`, then `GetAll` on
    `org.freedesktop.resolve1.Link`). Missing are the profile's `dns`
@@ -243,7 +256,8 @@ Checks run 4 seconds after a profile becomes held (not after it recovers
 from stale), every `checks.every` seconds while it is up, 15 seconds after
 a check where every probe failed, 4 seconds after a resume from suspend
 (the boot clock jumped further than the monotonic clock), and on `check`.
-A held profile whose DNS is missing something lights the lamp `degraded`.
+A check of a session that is gone by the time it finishes, or of one that is
+not connected, is thrown away.
 
 ## Doctor
 
@@ -285,8 +299,10 @@ The lamp, most urgent first:
 | `broken` | openvpn3 is broken and nothing is held | `icon_broken rebuild` |
 | `stale` | A profile is stale | `icon_off stale` |
 | `connecting` | A profile is starting or reconnecting | `icon_off …` |
-| `degraded` | A held profile's DNS is missing something | `icon_on dns` |
-| `held` | A profile is held, or a session without a profile is connected | `icon_on` |
+| `degraded` | A held profile's checks find fault with it | `icon_on` and `probes`, `route`, `dns` or `offline` |
+| `degraded` | The config cannot be used | `config` |
+| `held` | A held profile's health is good | `icon_on` |
+| `unchecked` | A profile is held with nothing to prove it works (yet), or a session without a profile is connected | `icon_on` |
 | `off` | Otherwise | `icon_off` |
 
 With `bar.words = false` only the glyph shows. The class is the lamp, then
@@ -314,18 +330,24 @@ works or cancels what you started.
 ## Agents
 
 `tablet why <target>` takes a host, `host:port`, an scp-style
-`user@host:path` or a URL. `route::why`: a profile's `outside` entry (a
-host, or `*.suffix`) wins; otherwise the longest zone the host is under
-names the profile. It prints whether that profile is held and exits 75 when
-it is not (`off`, `stale`, `failed`, ...), 0 when it is or when no profile
-claims the host.
+`user@host:path` or a URL. `route::why`: the longest zone the host is under
+names the profile, leaving out a profile whose `outside` entry (a host, or
+`*.suffix`) covers it; of several with the same zone, one that is held. A
+held one is checked on the spot. The verdict says the VPN is why when the
+profile is not held or not usable or its DNS is missing something (exit 75),
+this machine when it has no default route (75), and the service when the
+tunnel works, or when the host's own probe is the one that failed (0). It
+says so when there is no probe to confirm anything (0) and when no profile
+claims the host (0). With a broken config it says nothing about the host
+(1).
 
 `tablet need [profile] [--reason r] [--timeout s] -- cmd...` execs the
-command at once when the profile is held. Otherwise it sends `ask` and
+command at once when the profile is usable. One that is connected and not
+checked yet is waited for without asking. Otherwise it sends `ask` and
 waits: the daemon adds the request (with the requester, the nearest
 ancestor process that is not a shell, the command and its directory),
 lights the lamp `asking` and replies when it settles: once the profile is
-held, or with an error when you say Not now, the connect you accepted fails,
+usable, or with an error when you say Not now, the connect you accepted fails,
 goes stale, is cancelled or ends, or `timeout` seconds pass (300; at most
 3600). A request whose agent hangs up is dropped within a second. Once you
 said Connect the request is no longer waiting on you: the lamp and the
@@ -412,10 +434,10 @@ feeds the bar never waits for a disk or a full pipe. When a toggle arrives and n
 subscribed, the daemon starts `tablet-board` (next to `tablet`, else on
 `PATH`) and holds the show until it subscribes.
 
-The snapshot (`tablet status --json`) is `version`, `now`, `lamp`,
+The snapshot (`tablet status --json`) is `version`, `now`, `lamp`, `word`,
 `profiles` (each `name`, `default`, `ovpn`, `phase`, `since`,
-`connected_at`, `reason`, `session`, `checks`, `silent_for`, `signin_url`
-and `busy`), `others` (sessions without a profile), `asks`, `doctor`,
+`connected_at`, `reason`, `session`, `checks`, `health`, `usable`,
+`silent_for`, `signin_url` and `busy`), `others` (sessions without a profile), `asks`, `doctor`,
 `history` (newest first, at most 40), `openvpn3` (the session manager is
 running) and `config_error`. Times are Unix seconds.
 

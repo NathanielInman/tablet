@@ -1,7 +1,7 @@
 //! What the daemon knows, as the drawer receives it and `tablet status
 //! --json` prints it.
 
-use crate::checks::Report;
+use crate::checks::{Health, Report};
 use crate::doctor::Doctor;
 use crate::openvpn::Session;
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ pub enum Phase {
     /// openvpn3 waits for a web sign-in, a password or a challenge.
     #[serde(rename = "signin")]
     SignIn,
-    /// Connected, and the checks pass (or there are none yet).
+    /// Connected, and not stale. [`Health`] says whether the checks pass.
     Held,
     /// Was connected; openvpn3 lost the server and is trying again, or the
     /// session is paused.
@@ -93,8 +93,13 @@ pub struct ProfileView {
     /// Why it is stale, failed or dropped, or what openvpn3 is doing.
     pub reason: Option<String>,
     pub session: Option<Session>,
-    /// The last check.
+    /// The last check since it connected.
     pub checks: Option<Report>,
+    /// What that check says of it.
+    pub health: Health,
+    /// It works: held, and its checks (when it has any) do not say
+    /// otherwise. What `tablet need` waits for.
+    pub usable: bool,
     /// Seconds the server has been silent while bytes went out.
     pub silent_for: Option<f64>,
     /// The web sign-in page openvpn3 is waiting on.
@@ -157,9 +162,12 @@ pub struct Snapshot {
     pub version: String,
     /// Unix seconds when this was made.
     pub now: f64,
-    /// The lamp's state: `off`, `held`, `degraded`, `connecting`, `stale`,
-    /// `signin`, `asking`, `failed`, `dropped` or `broken`.
+    /// The lamp's state: `off`, `held`, `unchecked`, `degraded`,
+    /// `connecting`, `stale`, `signin`, `asking`, `failed`, `dropped` or
+    /// `broken`.
     pub lamp: String,
+    /// The word beside its glyph, or empty.
+    pub word: String,
     pub profiles: Vec<ProfileView>,
     /// openvpn3 sessions no profile claims.
     pub others: Vec<Session>,

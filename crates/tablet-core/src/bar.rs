@@ -1,71 +1,74 @@
 //! The waybar line: one lamp for every profile, the most urgent state
 //! first.
 
+use crate::checks::Health;
 use crate::config::Config;
 use crate::model::{Phase, Snapshot};
 use crate::protocol::BarLine;
 use crate::text::{escape, span};
 
-/// The lamp's state, most urgent first: a request waiting on you, a
-/// sign-in, something red, openvpn3 broken, a stale tunnel, one on its way
-/// up, a held one missing its DNS, a held one, nothing.
-pub fn lamp(s: &Snapshot) -> &'static str {
+/// The lamp's state and the word beside its glyph, most urgent first: a
+/// request waiting on you, a sign-in, something red, openvpn3 broken, a
+/// stale tunnel, one on its way up, a held one its checks find fault with, a
+/// config that cannot be used, a held one that works, one nothing proves,
+/// nothing.
+pub fn lamp(s: &Snapshot) -> (&'static str, &'static str) {
     let any = |ph: Phase| s.profiles.iter().any(|p| p.phase == ph);
-    let held = any(Phase::Held);
+    let held: Vec<Health> = s
+        .profiles
+        .iter()
+        .filter(|p| p.phase == Phase::Held)
+        .map(|p| p.health)
+        .collect();
     if s.asks.iter().any(|a| !a.accepted) {
-        "asking"
+        ("asking", "asked")
     } else if any(Phase::SignIn) {
-        "signin"
+        ("signin", "sign in")
     } else if any(Phase::Failed) {
-        "failed"
+        ("failed", "failed")
     } else if any(Phase::Dropped) {
-        "dropped"
-    } else if s.doctor.broken() && !held {
-        "broken"
+        ("dropped", "dropped")
+    } else if s.doctor.broken() && held.is_empty() {
+        ("broken", "rebuild")
     } else if any(Phase::Stale) {
-        "stale"
+        ("stale", "stale")
     } else if any(Phase::Starting) || any(Phase::Reconnecting) {
-        "connecting"
-    } else if held
-        && s.profiles.iter().any(|p| {
-            p.phase == Phase::Held && p.checks.as_ref().is_some_and(|c| !c.dns_missing.is_empty())
-        })
-    {
-        "degraded"
-    } else if held
+        ("connecting", "\u{2026}")
+    } else if let Some(h) = held.iter().find(|h| h.degraded()) {
+        ("degraded", h.word())
+    } else if s.config_error.is_some() {
+        ("degraded", "config")
+    } else if held.contains(&Health::Good) {
+        ("held", "")
+    } else if !held.is_empty()
         || s.others
             .iter()
             .any(|o| o.status.kind() == crate::openvpn::Kind::Connected)
     {
-        "held"
+        ("unchecked", "")
     } else {
-        "off"
+        ("off", "")
     }
 }
 
-fn word(lamp: &str) -> &'static str {
-    match lamp {
-        "asking" => "asked",
-        "signin" => "sign in",
-        "failed" => "failed",
-        "dropped" => "dropped",
-        "broken" => "rebuild",
-        "stale" => "stale",
-        "connecting" => "\u{2026}",
-        "degraded" => "dns",
-        _ => "",
-    }
+/// A tunnel is up, whatever else is to be said of it.
+fn up(s: &Snapshot) -> bool {
+    s.profiles.iter().any(|p| p.phase == Phase::Held)
+        || s.others
+            .iter()
+            .any(|o| o.status.kind() == crate::openvpn::Kind::Connected)
 }
 
 /// The waybar line for a snapshot.
 pub fn line(s: &Snapshot, cfg: &Config) -> BarLine {
     let lamp = s.lamp.as_str();
     let icon = match lamp {
-        "held" | "degraded" => &cfg.bar.icon_on,
+        "held" | "unchecked" => &cfg.bar.icon_on,
+        "degraded" if up(s) => &cfg.bar.icon_on,
         "broken" => &cfg.bar.icon_broken,
         _ => &cfg.bar.icon_off,
     };
-    let w = word(lamp);
+    let w = s.word.as_str();
     let text = if cfg.bar.words && !w.is_empty() {
         if icon.is_empty() {
             w.to_string()
@@ -136,9 +139,16 @@ pub fn tooltip(s: &Snapshot) -> String {
                             crate::text::ago(s.now - c.at)
                         ));
                     }
-                    if !c.dns_missing.is_empty() {
-                        l.push_str(&format!(" \u{b7} DNS missing {}", c.dns_missing.join(", ")));
+                    if let Some(d) = p.health.describe(c) {
+                        l.push_str(&format!(" \u{b7} {d}"));
                     }
+                }
+                if p.health == Health::Unchecked {
+                    l.push_str(if p.checks.is_some() {
+                        " \u{b7} no probes to prove it works"
+                    } else {
+                        " \u{b7} not checked yet"
+                    });
                 }
             }
             Phase::Off => {}
@@ -199,18 +209,72 @@ mod tests {
         }
     }
 
+    fn set_lamp(s: &mut Snapshot) {
+        let (l, w) = lamp(s);
+        s.lamp = l.into();
+        s.word = w.into();
+    }
+
+    #[test]
+    fn frost_is_for_a_tunnel_that_was_proven() {
+        let mut s = snap(Phase::Held);
+        assert_eq!(lamp(&s), ("unchecked", ""));
+        s.profiles[0].health = Health::Good;
+        assert_eq!(lamp(&s), ("held", ""));
+        for (h, w) in [
+            (Health::Dns, "dns"),
+            (Health::Partial, "probes"),
+            (Health::Failing, "probes"),
+            (Health::Bypassed, "route"),
+            (Health::Offline, "offline"),
+        ] {
+            s.profiles[0].health = h;
+            assert_eq!(lamp(&s), ("degraded", w));
+        }
+        // A session nobody has a profile for proves nothing.
+        let mut s = snap(Phase::Off);
+        s.others.push(crate::openvpn::Session {
+            status: crate::openvpn::Status {
+                major: 2,
+                minor: crate::openvpn::minor::CONN_CONNECTED,
+                message: String::new(),
+            },
+            ..Default::default()
+        });
+        assert_eq!(lamp(&s), ("unchecked", ""));
+    }
+
+    #[test]
+    fn a_broken_config_shows() {
+        let mut s = snap(Phase::Off);
+        s.config_error = Some("unknown field".into());
+        set_lamp(&mut s);
+        assert_eq!(s.lamp, "degraded");
+        assert_eq!(line(&s, &Config::default()).text, "\u{f0319} config");
+    }
+
+    #[test]
+    fn nothing_from_outside_is_markup() {
+        let mut s = snap(Phase::Failed);
+        s.profiles[0].reason = Some("<b>&".into());
+        set_lamp(&mut s);
+        let l = line(&s, &Config::default());
+        assert!(l.tooltip.contains("&lt;b&gt;&amp;"), "{}", l.tooltip);
+    }
+
     #[test]
     fn lines() {
         let cfg = Config::default();
         let mut s = snap(Phase::Held);
-        s.lamp = lamp(&s).into();
+        s.profiles[0].health = Health::Good;
+        set_lamp(&mut s);
         let l = line(&s, &cfg);
         assert_eq!(l.text, "\u{f0318}");
         assert_eq!(l.class, vec!["held"]);
         assert!(l.tooltip.starts_with("work: held 1m"));
 
         let mut s = snap(Phase::Failed);
-        s.lamp = lamp(&s).into();
+        set_lamp(&mut s);
         let l = line(&s, &cfg);
         assert_eq!(l.text, "\u{f0319} failed");
         assert!(
@@ -219,13 +283,13 @@ mod tests {
         );
 
         let mut s = snap(Phase::Starting);
-        s.lamp = lamp(&s).into();
+        set_lamp(&mut s);
         assert_eq!(line(&s, &cfg).class, vec!["connecting", "pulse"]);
 
         let mut quiet = Config::default();
         quiet.bar.words = false;
         let mut s = snap(Phase::Stale);
-        s.lamp = lamp(&s).into();
+        set_lamp(&mut s);
         assert_eq!(line(&s, &quiet).text, "\u{f0319}");
         assert_eq!(line(&s, &quiet).alt, "stale");
     }
@@ -257,16 +321,17 @@ mod tests {
             phase: Phase::Dropped,
             ..Default::default()
         });
-        assert_eq!(lamp(&s), "dropped");
+        assert_eq!(lamp(&s).0, "dropped");
         s.asks.push(Default::default());
-        assert_eq!(lamp(&s), "asking");
+        assert_eq!(lamp(&s).0, "asking");
         let mut s = snap(Phase::Off);
         s.doctor.missing.push(("a".into(), "b".into()));
-        assert_eq!(lamp(&s), "broken");
+        assert_eq!(lamp(&s).0, "broken");
         // A held tunnel keeps working on the old binaries.
         let mut s = snap(Phase::Held);
+        s.profiles[0].health = Health::Good;
         s.doctor.missing.push(("a".into(), "b".into()));
-        assert_eq!(lamp(&s), "held");
-        assert_eq!(lamp(&snap(Phase::Off)), "off");
+        assert_eq!(lamp(&s).0, "held");
+        assert_eq!(lamp(&snap(Phase::Off)).0, "off");
     }
 }

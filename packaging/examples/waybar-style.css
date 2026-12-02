@@ -2,6 +2,7 @@
    ~/.config/waybar/style.css and adjust the colors. */
 #custom-tablet.off,
 #custom-tablet.offline { color: #616e88; }
+#custom-tablet.unchecked { color: #c5c8c6; }
 #custom-tablet.held { color: #88c0d0; }
 #custom-tablet.degraded,
 #custom-tablet.connecting,

@@ -2,13 +2,16 @@
 //! `CONN_CONNECTED` for a session the server stopped answering long ago, so
 //! Tablet looks for itself:
 //!
-//! - **Probes**: a TCP connect to each host a profile names, which also
-//!   proves its name resolved through the tunnel's DNS.
+//! - **Probes**: a TCP connect to each host a profile names, and whether it
+//!   went out of the tunnel's interface: one that is reached another way
+//!   answers without proving anything.
 //! - **DNS**: the tunnel's link in systemd-resolved has the resolvers and
 //!   routing-only domains the profile expects.
 //! - **Silence**: openvpn3's `BYTES_IN` stops growing while `BYTES_OUT`
 //!   keeps growing. Servers send keepalives every few seconds, so a minute
 //!   and a half of nothing back means the other end is gone.
+//! - **Offline**: this machine has no default route at all, so nothing that
+//!   fails is the tunnel's fault.
 
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -57,6 +60,15 @@ pub struct Probe {
     pub ms: u64,
     /// Why it failed: `no address`, `timed out`, `unreachable`, ...
     pub error: Option<String>,
+    /// The interface it went out of, when that could be told.
+    pub via: Option<String>,
+}
+
+impl Probe {
+    /// It answered, but not through `device`.
+    pub fn bypasses(&self, device: &str) -> bool {
+        self.ok && !device.is_empty() && self.via.as_deref().is_some_and(|v| v != device)
+    }
 }
 
 /// Connects to `target` within `timeout`. A refusal still proves the path
@@ -100,11 +112,14 @@ pub fn probe(target: &str, timeout: Duration) -> Probe {
         }
     };
     let mut last = None;
-    for a in addrs.iter().take(3) {
-        let left = timeout.saturating_sub(start.elapsed());
+    let tried = addrs.len().min(3);
+    for (i, a) in addrs.iter().take(3).enumerate() {
+        // An address that never answers leaves time for the next one.
+        let left = timeout.saturating_sub(start.elapsed()) / (tried - i) as u32;
         if left.is_zero() {
             break;
         }
+        out.via = interface_to(a);
         match TcpStream::connect_timeout(a, left) {
             Ok(_) => {
                 out.ok = true;
@@ -126,6 +141,100 @@ pub fn probe(target: &str, timeout: Duration) -> Probe {
         });
     }
     out
+}
+
+/// The system has an interface of that name with an address.
+pub fn is_interface(name: &str) -> bool {
+    !name.is_empty() && interfaces().iter().any(|(n, _)| n == name)
+}
+
+/// The interface the system would send to `addr` from, by the source
+/// address it picks. Sends nothing.
+fn interface_to(addr: &SocketAddr) -> Option<String> {
+    let any: SocketAddr = if addr.is_ipv4() {
+        ([0, 0, 0, 0], 0).into()
+    } else {
+        ([0u16; 8], 0).into()
+    };
+    let s = std::net::UdpSocket::bind(any).ok()?;
+    s.connect(addr).ok()?;
+    let source = s.local_addr().ok()?.ip();
+    interfaces()
+        .into_iter()
+        .find(|(_, ip)| *ip == source)
+        .map(|(name, _)| name)
+}
+
+/// Every interface's addresses.
+#[cfg(unix)]
+fn interfaces() -> Vec<(String, IpAddr)> {
+    let mut out = vec![];
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `list`, which is walked while it is live and
+    // freed once; each address is read as the family it says it is.
+    unsafe {
+        if libc::getifaddrs(&mut list) != 0 {
+            return out;
+        }
+        let mut at = list;
+        while let Some(i) = at.as_ref() {
+            if let Some(a) = i.ifa_addr.as_ref() {
+                let ip = match a.sa_family as i32 {
+                    libc::AF_INET => {
+                        let a = std::ptr::read_unaligned(i.ifa_addr.cast::<libc::sockaddr_in>());
+                        Some(IpAddr::from(a.sin_addr.s_addr.to_ne_bytes()))
+                    }
+                    libc::AF_INET6 => {
+                        let a = std::ptr::read_unaligned(i.ifa_addr.cast::<libc::sockaddr_in6>());
+                        Some(IpAddr::from(a.sin6_addr.s6_addr))
+                    }
+                    _ => None,
+                };
+                if let Some(ip) = ip {
+                    let name = std::ffi::CStr::from_ptr(i.ifa_name);
+                    out.push((name.to_string_lossy().into_owned(), ip));
+                }
+            }
+            at = i.ifa_next;
+        }
+        libc::freeifaddrs(list);
+    }
+    out
+}
+
+#[cfg(not(unix))]
+fn interfaces() -> Vec<(String, IpAddr)> {
+    vec![]
+}
+
+/// Whether this machine has no way out: no default route (or the halves of
+/// one that a full tunnel sets) in the kernel's tables. Says nothing on
+/// systems without `/proc`.
+pub fn offline() -> bool {
+    let (Ok(v4), v6) = (
+        std::fs::read_to_string("/proc/net/route"),
+        std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default(),
+    ) else {
+        return false;
+    };
+    !has_default(&v4, &v6)
+}
+
+/// A default route in `/proc/net/route` or `/proc/net/ipv6_route`.
+pub fn has_default(v4: &str, v6: &str) -> bool {
+    let four = v4.lines().skip(1).any(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        // Destination 0.0.0.0 with mask 0.0.0.0, or 0.0.0.0/1.
+        f.get(1) == Some(&"00000000") && matches!(f.get(7), Some(&"00000000") | Some(&"00000080"))
+    });
+    // The loopback's own ::/0 is the kernel's "unreachable" entry.
+    let six = v6.lines().any(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        f.first().is_some_and(|d| d.bytes().all(|b| b == b'0'))
+            && f.get(1) == Some(&"00")
+            && f.last().is_some_and(|i| *i != "lo")
+    });
+    four || six
 }
 
 fn short_io(e: &std::io::Error) -> String {
@@ -247,9 +356,97 @@ pub struct Report {
     pub dns_applied: bool,
     /// Why setting the DNS failed.
     pub dns_error: Option<String>,
+    /// Why the DNS could not be looked at, when the profile expects some.
+    pub dns_unknown: Option<String>,
+    /// The tunnel's interface, when it exists here.
+    pub device: String,
+    /// This machine had no default route.
+    pub offline: bool,
+}
+
+/// How a held tunnel is, by its last check.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Health {
+    /// Not checked yet, or there is no probe to prove anything with.
+    #[default]
+    Unchecked,
+    /// A probe answered through the tunnel and nothing is amiss.
+    Good,
+    /// This machine has no network, so the probes say nothing.
+    Offline,
+    /// Every probe failed, but not twice yet.
+    Failing,
+    /// Some probes failed.
+    Partial,
+    /// What answered was not reached through the tunnel.
+    Bypassed,
+    /// The link's DNS is missing something the profile expects.
+    Dns,
+}
+
+impl Health {
+    /// Held, and something is wrong with it.
+    pub fn degraded(self) -> bool {
+        !matches!(self, Health::Unchecked | Health::Good)
+    }
+
+    /// Beside the lamp's glyph.
+    pub fn word(self) -> &'static str {
+        match self {
+            Health::Unchecked | Health::Good => "",
+            Health::Offline => "offline",
+            Health::Failing | Health::Partial => "probes",
+            Health::Bypassed => "route",
+            Health::Dns => "dns",
+        }
+    }
+
+    /// In words, for the drawer, the tooltip and the CLI.
+    pub fn describe(self, r: &Report) -> Option<String> {
+        let list = |f: &dyn Fn(&Probe) -> bool| {
+            let v: Vec<&str> = r
+                .probes
+                .iter()
+                .filter(|p| f(p))
+                .map(|p| p.target.as_str())
+                .collect();
+            v.join(", ")
+        };
+        match self {
+            Health::Unchecked | Health::Good => None,
+            Health::Offline => Some("this machine has no network (no default route)".into()),
+            Health::Failing => Some("no probe answered; checking again".into()),
+            Health::Partial => Some(format!("{} did not answer", list(&|p| !p.ok))),
+            Health::Bypassed => Some(format!(
+                "{} answered, but not through {}",
+                list(&|p| p.bypasses(&r.device)),
+                r.device
+            )),
+            Health::Dns => Some(format!("DNS is missing {}", r.dns_missing.join(", "))),
+        }
+    }
 }
 
 impl Report {
+    pub fn health(&self) -> Health {
+        if self.probes.iter().any(|p| !p.ok) && self.offline {
+            Health::Offline
+        } else if self.all_failed() {
+            Health::Failing
+        } else if self.failed() > 0 {
+            Health::Partial
+        } else if !self.probes.is_empty() && self.probes.iter().all(|p| p.bypasses(&self.device)) {
+            Health::Bypassed
+        } else if !self.dns_missing.is_empty() {
+            Health::Dns
+        } else if self.probes.is_empty() {
+            Health::Unchecked
+        } else {
+            Health::Good
+        }
+    }
+
     /// Probes ran and every one failed.
     pub fn all_failed(&self) -> bool {
         !self.probes.is_empty() && self.probes.iter().all(|p| !p.ok)
@@ -263,28 +460,32 @@ impl Report {
 /// openvpn3's byte counters over time, to see a server go silent.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Silence {
-    /// `(time, BYTES_IN, BYTES_OUT)` when `BYTES_IN` last grew.
-    heard: Option<(f64, i64, i64)>,
-    last_out: i64,
+    /// The last `(BYTES_IN, BYTES_OUT)`.
+    last: Option<(i64, i64)>,
+    /// When the first byte went out that nothing has come back since.
+    unanswered: Option<f64>,
 }
 
 impl Silence {
     /// Records a reading. Counters that go backwards (a new session, a
     /// reconnect) start over.
     pub fn sample(&mut self, t: f64, bytes_in: i64, bytes_out: i64) {
-        match self.heard {
-            Some((_, i, o)) if bytes_in == i && bytes_out >= o => {}
-            _ => self.heard = Some((t, bytes_in, bytes_out)),
+        match self.last {
+            Some((i, o)) if bytes_in == i && bytes_out >= o => {
+                if bytes_out > o && self.unanswered.is_none() {
+                    self.unanswered = Some(t);
+                }
+            }
+            _ => self.unanswered = None,
         }
-        self.last_out = bytes_out;
+        self.last = Some((bytes_in, bytes_out));
     }
 
-    /// Seconds the server has said nothing while we kept sending, or `None`
-    /// while it is talking (or nothing went out either, which is an idle
-    /// tunnel on a server that sends no keepalives, not a dead one).
+    /// Seconds the server has said nothing since something was sent, or
+    /// `None` while it is talking. An idle tunnel to a server that sends no
+    /// keepalives is not dead, however long it has been idle.
     pub fn silent_for(&self, now: f64) -> Option<f64> {
-        let (t, _, out) = self.heard?;
-        (self.last_out > out).then_some(now - t)
+        self.unanswered.map(|t| now - t)
     }
 
     pub fn reset(&mut self) {
@@ -367,15 +568,87 @@ mod tests {
         // Bytes go out, nothing comes back.
         s.sample(30.0, 100, 160);
         s.sample(90.0, 100, 220);
-        assert_eq!(s.silent_for(95.0), Some(95.0));
+        assert_eq!(s.silent_for(95.0), Some(65.0));
         // The server answers.
         s.sample(100.0, 140, 230);
         assert_eq!(s.silent_for(105.0), None);
-        // An idle tunnel: nothing either way.
+        // An idle tunnel: nothing either way, then one packet out. The
+        // clock starts with the packet, not with the idling.
         s.sample(400.0, 140, 230);
         assert_eq!(s.silent_for(500.0), None);
+        s.sample(500.0, 140, 240);
+        assert_eq!(s.silent_for(502.0), Some(2.0));
         // A reconnect resets the counters.
-        s.sample(500.0, 10, 10);
+        s.sample(510.0, 10, 10);
         assert_eq!(s.silent_for(600.0), None);
+    }
+
+    fn probe_of(ok: bool, via: Option<&str>) -> Probe {
+        Probe {
+            target: "wiki.corp.example.com".into(),
+            ok,
+            via: via.map(String::from),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn health() {
+        let of = |probes: Vec<Probe>| Report {
+            probes,
+            device: "tun0".into(),
+            ..Default::default()
+        };
+        assert_eq!(of(vec![]).health(), Health::Unchecked);
+        let good = probe_of(true, Some("tun0"));
+        assert_eq!(of(vec![good.clone()]).health(), Health::Good);
+        // An interface nobody can name is not held against it.
+        assert_eq!(of(vec![probe_of(true, None)]).health(), Health::Good);
+        assert_eq!(
+            of(vec![probe_of(false, Some("tun0"))]).health(),
+            Health::Failing
+        );
+        assert_eq!(
+            of(vec![good.clone(), probe_of(false, None)]).health(),
+            Health::Partial
+        );
+        let around = probe_of(true, Some("wlan0"));
+        let r = of(vec![around.clone()]);
+        assert_eq!(r.health(), Health::Bypassed);
+        assert!(
+            r.health()
+                .describe(&r)
+                .unwrap()
+                .contains("not through tun0")
+        );
+        assert_eq!(of(vec![around, good.clone()]).health(), Health::Good);
+        let mut r = of(vec![good]);
+        r.dns_missing = vec!["zone corp.example.com".into()];
+        assert_eq!(r.health(), Health::Dns);
+        let mut r = of(vec![probe_of(false, None)]);
+        r.offline = true;
+        assert_eq!(r.health(), Health::Offline);
+    }
+
+    #[test]
+    fn finds_the_way_out() {
+        let head = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n";
+        let lan = "wlan0 0000A8C0 00000000 0001 0 0 600 00FFFFFF 0 0 0\n";
+        let default = "wlan0 00000000 0101A8C0 0003 0 0 600 00000000 0 0 0\n";
+        let half = "tun0 00000000 0100080A 0003 0 0 0 00000080 0 0 0\n";
+        assert!(!has_default(&format!("{head}{lan}"), ""));
+        assert!(has_default(&format!("{head}{lan}{default}"), ""));
+        assert!(has_default(&format!("{head}{half}"), ""));
+        let zero = "00000000000000000000000000000000";
+        let six = |dev: &str| format!("{zero} 00 {zero} 00 {zero} 00000400 1 0 00000003 {dev}\n");
+        assert!(!has_default(head, &six("lo")));
+        assert!(has_default(head, &six("wlan0")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn loopback_goes_out_of_lo() {
+        let a: SocketAddr = ([127, 0, 0, 1], 9).into();
+        assert_eq!(interface_to(&a).as_deref(), Some("lo"));
     }
 }

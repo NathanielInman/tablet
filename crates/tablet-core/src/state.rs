@@ -4,7 +4,7 @@
 //! Connect) and carries out the [`Effect`]s that [`Model::refresh`]
 //! returns.
 
-use crate::checks::{Report, Silence};
+use crate::checks::{Health, Report, Silence};
 use crate::config::{Config, Profile};
 use crate::doctor::Doctor;
 use crate::model::{Ask, Entry, Phase, ProfileView, Red, Snapshot};
@@ -252,7 +252,11 @@ impl Model {
         }
         self.tombs.retain(|(p, _)| p != &s.path);
         self.read_at.insert(s.path.clone(), read);
-        if let Some(t) = s.profile.as_ref().and_then(|p| self.tracks.get_mut(p)) {
+        // Only of the session that counts: another one's counters (a refused
+        // one that lingers) would read as the server talking.
+        if let Some(t) = s.profile.as_ref().and_then(|p| self.tracks.get_mut(p))
+            && t.path.as_deref() == Some(&s.path)
+        {
             t.silence
                 .sample(now, s.stat("BYTES_IN"), s.stat("BYTES_OUT"));
         }
@@ -429,22 +433,38 @@ impl Model {
         Some(dead)
     }
 
-    pub fn checking(&mut self, profile: &str, on: bool) {
-        if let Some(t) = self.tracks.get_mut(profile) {
-            t.checking = on;
-        }
+    /// A check begins; returns the session it is of.
+    pub fn checking(&mut self, profile: &str) -> Option<String> {
+        let t = self.tracks.get_mut(profile)?;
+        t.checking = true;
+        t.path.clone()
     }
 
-    /// A check finished.
-    pub fn checked(&mut self, profile: &str, r: Report) {
-        if let Some(t) = self.tracks.get_mut(profile) {
-            t.checking = false;
-            if r.all_failed() {
-                t.fails += 1;
-            } else if !r.probes.is_empty() {
-                t.fails = 0;
-            }
-            t.checks = Some(r);
+    /// A check of `session` finished. One of a session that is gone, or of
+    /// one that is reconnecting, proves nothing.
+    pub fn checked(&mut self, profile: &str, session: Option<&str>, r: Report) {
+        let Some(t) = self.tracks.get_mut(profile) else {
+            return;
+        };
+        t.checking = false;
+        if t.path.as_deref() != session || !matches!(t.phase, Phase::Held | Phase::Stale) {
+            return;
+        }
+        match r.health() {
+            Health::Failing => t.fails += 1,
+            // Not the tunnel's fault, and no proof of it either.
+            Health::Offline | Health::Unchecked => {}
+            _ => t.fails = 0,
+        }
+        t.checks = Some(r);
+    }
+
+    /// What the last check said may no longer hold (the machine slept).
+    pub fn unchecked(&mut self, profile: &str) {
+        if let Some(t) = self.tracks.get_mut(profile)
+            && t.phase == Phase::Held
+        {
+            t.checks = None;
         }
     }
 
@@ -483,7 +503,9 @@ impl Model {
         }
         self.next_ask += 1;
         a.id = self.next_ask;
-        a.accepted = false;
+        // Connected, only not checked yet: there is nothing to say yes to.
+        a.accepted = self.phase(&a.profile) == Phase::Held;
+        a.accepted_at = a.at;
         let id = a.id;
         self.asks.push(a);
         Ok(id)
@@ -569,12 +591,22 @@ impl Model {
                     t.accepted = 0;
                     t.fails = 0;
                     t.checks = None;
+                    t.silence.reset();
+                    t.silence
+                        .sample(now, s.stat("BYTES_IN"), s.stat("BYTES_OUT"));
                 }
                 match s.status.kind() {
                     Kind::Starting | Kind::Reconnecting => {
                         t.trying_since.get_or_insert(now);
                     }
                     _ => t.trying_since = None,
+                }
+                if s.status.kind() != Kind::Connected {
+                    // What was checked before it went away proves nothing
+                    // once it is back.
+                    t.fails = 0;
+                    t.checks = None;
+                    t.silence.reset();
                 }
             }
             let (phase, reason) = derive(
@@ -662,7 +694,19 @@ impl Model {
             } else {
                 None
             };
+            let health = match (&t.checks, phase) {
+                (Some(r), Phase::Held) => r.health(),
+                _ => Health::Unchecked,
+            };
+            let usable = phase == Phase::Held
+                && match health {
+                    Health::Unchecked => p.probes.is_empty() || t.checks.is_some(),
+                    Health::Failing | Health::Offline => false,
+                    _ => true,
+                };
             views.push(ProfileView {
+                health,
+                usable,
                 name: p.name.clone(),
                 default: default.as_deref() == Some(&p.name),
                 ovpn: crate::paths::tilde(&p.ovpn_path()),
@@ -685,7 +729,7 @@ impl Model {
                 settled.push((a.id, Err(format!("there is no profile `{}`", a.profile))));
                 continue;
             };
-            if v.phase == Phase::Held {
+            if v.usable {
                 settled.push((a.id, Ok(())));
             } else if a.accepted && v.since >= a.accepted_at {
                 // What you said yes to did not work out.
@@ -716,6 +760,7 @@ impl Model {
             version: env!("CARGO_PKG_VERSION").into(),
             now: now + self.offset,
             lamp: String::new(),
+            word: String::new(),
             profiles: views,
             others,
             asks: self.asks.clone(),
@@ -742,7 +787,10 @@ impl Model {
             self.red = red.clone();
             effects.push(Effect::Red(red));
         }
-        snap.lamp = crate::bar::lamp(&snap).to_string();
+        (snap.lamp, snap.word) = {
+            let (lamp, word) = crate::bar::lamp(&snap);
+            (lamp.to_string(), word.to_string())
+        };
         let line = serde_json::to_string(&crate::bar::line(&snap, &self.cfg)).unwrap_or_default();
         if line != self.bar_line {
             self.bar_line = line.clone();
@@ -1021,6 +1069,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
             ok,
             ms: 30,
             error: (!ok).then(|| "timed out".into()),
+            via: None,
         };
         Report {
             at: 0.0,
@@ -1083,6 +1132,9 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         assert_eq!(whats(&e), vec!["connected"]);
         assert!(e.contains(&Effect::Check("work".into())));
         assert_eq!(m.snap.profile("work").unwrap().connected_at, Some(20.0));
+        assert_eq!(m.snap.lamp, "unchecked");
+        m.checked("work", Some("/s/1"), report(true));
+        m.refresh(24.0);
         assert_eq!(m.snap.lamp, "held");
     }
 
@@ -1759,21 +1811,126 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
             0.0,
         );
         m.refresh(0.0);
-        m.checked("work", report(false));
+        m.checked("work", Some("/s/1"), report(false));
         m.refresh(10.0);
         assert_eq!(phase(&m), Phase::Held, "one bad check is not enough");
         assert_eq!(m.fails("work"), 1);
-        m.checked("work", report(false));
+        m.checked("work", Some("/s/1"), report(false));
         let e = m.refresh(20.0);
         assert_eq!(phase(&m), Phase::Stale);
         assert_eq!(whats(&e), vec!["stale"]);
         assert_eq!(m.snap.lamp, "stale");
-        m.checked("work", report(true));
+        m.checked("work", Some("/s/1"), report(true));
         let e = m.refresh(30.0);
         assert_eq!(phase(&m), Phase::Held);
         assert_eq!(whats(&e), vec!["recovered"]);
         // Coming back from stale does not ask for another check.
         assert!(!e.contains(&Effect::Check("work".into())));
+    }
+
+    #[test]
+    fn frost_only_once_a_check_says_so() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        assert_eq!(m.snap.lamp, "unchecked");
+        assert!(!m.snap.profile("work").unwrap().usable);
+        m.checked("work", Some("/s/1"), report(false));
+        m.refresh(1.0);
+        assert_eq!(
+            (m.snap.lamp.as_str(), m.snap.word.as_str()),
+            ("degraded", "probes")
+        );
+        assert!(!m.snap.profile("work").unwrap().usable);
+        let mut half = report(true);
+        half.probes[1].ok = false;
+        m.checked("work", Some("/s/1"), half);
+        m.refresh(2.0);
+        assert_eq!(m.snap.lamp, "degraded");
+        assert!(m.snap.profile("work").unwrap().usable, "the tunnel works");
+        m.checked("work", Some("/s/1"), report(true));
+        m.refresh(3.0);
+        assert_eq!(m.snap.lamp, "held");
+        // Slept: what was checked may no longer hold.
+        m.unchecked("work");
+        m.refresh(4.0);
+        assert_eq!(m.snap.lamp, "unchecked");
+    }
+
+    #[test]
+    fn a_profile_without_probes_is_usable_and_never_frost() {
+        let mut c = cfg();
+        c.profiles[0].probes.clear();
+        let mut m = Model::new(c, None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        assert_eq!(m.snap.lamp, "unchecked");
+        assert!(m.snap.profile("work").unwrap().usable);
+    }
+
+    #[test]
+    fn a_check_of_another_session_or_while_reconnecting_proves_nothing() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        m.checked("work", Some("/s/0"), report(false));
+        m.checked("work", Some("/s/0"), report(false));
+        m.refresh(1.0);
+        assert_eq!(m.fails("work"), 0);
+        move_to(&mut m, minor::CONN_RECONNECTING);
+        m.refresh(2.0);
+        m.checked("work", Some("/s/1"), report(false));
+        m.checked("work", Some("/s/1"), report(false));
+        move_to(&mut m, minor::CONN_CONNECTED);
+        m.refresh(3.0);
+        assert_eq!(phase(&m), Phase::Held);
+        // Nor does one from before it.
+        m.checked("work", Some("/s/1"), report(false));
+        move_to(&mut m, minor::CONN_RECONNECTING);
+        m.refresh(4.0);
+        move_to(&mut m, minor::CONN_CONNECTED);
+        m.refresh(5.0);
+        assert_eq!(m.fails("work"), 0);
+        assert_eq!(m.snap.lamp, "unchecked");
+    }
+
+    #[test]
+    fn offline_is_not_the_tunnels_fault() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        for t in 1..5 {
+            let mut r = report(false);
+            r.offline = true;
+            m.checked("work", Some("/s/1"), r);
+            m.refresh(t as f64);
+        }
+        assert_eq!(phase(&m), Phase::Held);
+        assert_eq!(m.snap.word, "offline");
+    }
+
+    #[test]
+    fn a_request_about_a_tunnel_not_checked_yet_waits_without_asking() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        let id = ask(&mut m);
+        m.refresh(1.0);
+        assert_eq!(m.snap.lamp, "unchecked");
+        m.checked("work", Some("/s/1"), report(false));
+        assert_eq!(resolved(&m.refresh(2.0), id), None);
+        m.checked("work", Some("/s/1"), report(false));
+        assert!(matches!(resolved(&m.refresh(20.0), id), Some(Err(_))));
+    }
+
+    #[test]
+    fn a_lingering_sessions_counters_are_not_the_server_talking() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        let mut live = session("/s/1", minor::CONN_CONNECTED, 10.0);
+        let mut dead = session("/s/0", minor::CONN_AUTH_FAILED, 0.0);
+        dead.stats.insert("BYTES_IN".into(), 7);
+        live.stats.insert("BYTES_IN".into(), 1000);
+        for (i, t) in [0.0, 50.0, 100.0, 160.0].into_iter().enumerate() {
+            live.stats.insert("BYTES_OUT".into(), 1000 + 500 * i as i64);
+            sessions(&mut m, vec![dead.clone(), live.clone()], t);
+            m.refresh(t);
+        }
+        assert_eq!(phase(&m), Phase::Stale);
     }
 
     #[test]
@@ -1789,8 +1946,8 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         m.refresh(60.0);
         assert_eq!(phase(&m), Phase::Held);
         s.stats.insert("BYTES_OUT".into(), 9000);
-        read(&mut m, s.clone(), 100.0);
-        m.refresh(100.0);
+        read(&mut m, s.clone(), 155.0);
+        m.refresh(155.0);
         assert_eq!(phase(&m), Phase::Stale);
         assert!(
             m.snap
@@ -1802,8 +1959,8 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
                 .contains("sent nothing for 1m")
         );
         s.stats.insert("BYTES_IN".into(), 1200);
-        read(&mut m, s, 110.0);
-        m.refresh(110.0);
+        read(&mut m, s, 160.0);
+        m.refresh(160.0);
         assert_eq!(phase(&m), Phase::Held);
     }
 
@@ -1843,6 +2000,9 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
             3.0,
         );
         let e = m.refresh(3.0);
+        assert!(!e.contains(&Effect::Resolve(id, Ok(()))), "not proven yet");
+        m.checked("work", Some("/s/1"), report(true));
+        let e = m.refresh(4.0);
         assert!(e.contains(&Effect::Resolve(id, Ok(()))));
         assert!(m.snap.asks.is_empty());
 

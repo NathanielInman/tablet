@@ -43,8 +43,10 @@ That script is what Tablet replaces.
 - **The lamp tells the truth.** The daemon follows every openvpn3 session
   on the system bus (its signals, plus a read of its status every few
   seconds while one exists, since openvpn3 does not promise to signal every
-  change). Frost means connected and checked. Amber means it is connecting,
-  waiting on a sign-in, or an agent is asking. Red means failed or dropped,
+  change). Frost means connected and a probe answered through it. Plain
+  means connected with nothing to prove it works: not checked yet, or no
+  probes. Amber means it is connecting, waiting on a sign-in, an agent is
+  asking, or the checks found something wrong (the word says what). Red means failed or dropped,
   and stays red (through restarts and upgrades too) until you act or the
   tunnel is back.
 - **Stale is a state.** openvpn3 can report `CONN_CONNECTED` for a session
@@ -147,13 +149,17 @@ your session instead, copy
 A click opens the drawer, which has the buttons that fit the state; the
 click itself never connects or disconnects anything. A right-click opens it
 on the Checks tab and a middle-click checks now. The module's classes are the
-lamp's state: `off`, `held`, `degraded` (held, but the DNS is missing
-something), `connecting`, `signin`, `asking`, `stale`, `failed`, `dropped`,
+lamp's state: `off`, `held` (a probe answered through it), `unchecked`
+(connected, with nothing to prove it works), `degraded` (connected, but some
+probes fail, or answer without going through the tunnel, or the DNS is
+missing something, or there is no network; or the config is broken),
+`connecting`, `signin`, `asking`, `stale`, `failed`, `dropped`,
 `broken` (openvpn3 cannot start) and `offline` (no daemon), plus `pulse`
 while it waits on something:
 
 ```css
 #custom-tablet.off, #custom-tablet.offline { color: #616e88; }
+#custom-tablet.unchecked { color: #c5c8c6; }
 #custom-tablet.held { color: #88c0d0; }
 #custom-tablet.degraded, #custom-tablet.connecting,
 #custom-tablet.signin, #custom-tablet.asking { color: #ebcb8b; }
@@ -208,8 +214,9 @@ and `tablet doctor` say what is wrong.
 
 ## For agents
 
-Three commands, each with an exit status an agent can act on (75 means the
-VPN is the problem):
+Commands with an exit status an agent can act on (75: the VPN, or this
+machine's network, is the problem; 0: it is not; 1: something else, such as
+a profile that does not exist):
 
 ```sh
 tablet why https://grafana.corp.example.com/d/abc
@@ -279,8 +286,9 @@ Tablet does not speak the VPN protocol. It starts sessions with
 page), ends them with the session's `Disconnect` method, and reads the rest
 from openvpn3's session manager on the system bus. It never starts openvpn3
 just to ask it something: with no session manager running there is nothing to
-read. Probes are plain TCP connects through the system resolver, so a probe
-that answers also proves its name resolved through the tunnel. The tunnel's
+read. Probes are plain TCP connects through the system resolver; Tablet also
+looks at which interface each one goes out of, since an answer that did not
+come through the tunnel proves nothing about it. The tunnel's
 DNS comes from systemd-resolved's D-Bus API. The doctor reads ELF headers
 and `/proc`; it runs no programs.
 
