@@ -12,9 +12,11 @@ for whatever you change.
 - `tablet-core`: openvpn3's statuses and sessions (`openvpn.rs`), the checks
   (`checks.rs`), the doctor (`doctor.rs`), names to profiles (`route.rs`),
   the daemon's state and its transitions (`state.rs`: what happened in,
-  effects out), the bar line (`bar.rs`), config, the socket protocol and the
+  effects out), what the drawer shows and offers (`view.rs`), the bar line
+  (`bar.rs`), config, the socket protocol and the
   waybar reader. No D-Bus, no UI. A new rule about a profile's phase belongs
-  in `state.rs` with a test.
+  in `state.rs` with a test, and one about a button, a key or a headline in
+  `view.rs` with a test; `drawer.rs` only draws them.
 - `tablet`: the daemon (`daemon.rs`: threads, sockets, `session-start`
   and probes around `state::Model`), the VPN client behind the `Driver`
   trait (`driver/`: openvpn3 and the zbus glue in `driver/dbus.rs` on Linux,
@@ -37,11 +39,10 @@ openvpn3 sessions and a resolved link, waybar CSS). Add a recorded sample
 when you touch a parser, and replace every address, host, path and id
 first.
 
-To look at the drawer without a desktop, render it under GTK's broadway
-backend: `gtk4-broadwayd :7 &`, then
-`GDK_BACKEND=broadway BROADWAY_DISPLAY=:7 target/debug/tablet-board --shot
-out.png snapshot.json [now|checks|doctor|history]`, with a snapshot from
-`tablet status --json`.
+To look at the drawer without a desktop: `tools/shot.sh out.png
+snapshot.json [now|checks|doctor|history]`, with a snapshot from `tablet
+status --json`. It renders under GTK's broadway backend, off the desktop's
+bus and runtime directory.
 
 ## Never touch a real VPN
 

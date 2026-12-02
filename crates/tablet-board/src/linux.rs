@@ -79,6 +79,9 @@ fn connection(tx: async_channel::Sender<Msg>) {
                 }
             }
         }
+        if tx.send_blocking(Msg::Lost).is_err() {
+            return;
+        }
         std::thread::sleep(Duration::from_millis(800));
     }
 }

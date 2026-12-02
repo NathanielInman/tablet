@@ -82,6 +82,9 @@ impl Doctor {
                 }
             );
         }
+        if self.checked == 0 {
+            return "openvpn3's libraries were not looked at (doctor.binaries is empty)".into();
+        }
         format!("openvpn3 is fine ({} binaries link)", self.checked)
     }
 }

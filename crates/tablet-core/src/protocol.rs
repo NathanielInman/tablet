@@ -81,6 +81,9 @@ pub enum Request {
         #[serde(default)]
         profile: Option<String>,
     },
+    /// Opens `doctor.terminal` on openvpn3's own questions, for a sign-in
+    /// that has no web page.
+    SignInByHand,
     /// An agent asks for a profile. The reply comes once the profile is
     /// held (`ok`), or with an `error` when you decline, the connect fails
     /// or `timeout` seconds pass.

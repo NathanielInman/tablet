@@ -16,12 +16,15 @@ use std::time::Duration;
 use tablet_core::config::Config;
 use tablet_core::model::{Phase, ProfileView, Snapshot};
 use tablet_core::protocol::{Event, Request};
-use tablet_core::text::{ago, bytes, rate, short_when, span, when};
+use tablet_core::text::{ago, bytes, rate, span, when};
+use tablet_core::view::{self, Act};
 
 pub enum Msg {
     /// Another app's drawer opened: close this one.
     OtherDrawerOpened,
     Event(Event),
+    /// The daemon's stream ended: what is shown is the last there was.
+    Lost,
     /// A watched stylesheet or the config changed.
     Restyle,
     /// A command the user gave failed.
@@ -35,8 +38,17 @@ const OK: &str = "\u{2713}";
 const BAD: &str = "\u{2717}";
 /// Seconds of traffic the graph keeps.
 const GRAPH_SECS: usize = 60;
-/// How long a command's message stays in the notice line.
+/// How long a command's message stays in the notice line, and an error.
 const NOTICE_FOR: Duration = Duration::from_secs(4);
+const ERROR_FOR: Duration = Duration::from_secs(15);
+/// The daemon sends a snapshot every few seconds whatever happens; this long
+/// without one, it hangs.
+const QUIET_FOR: f64 = 20.0;
+/// How long a second press has to follow the first.
+const AGAIN_FOR: f64 = 4.0;
+/// How tall a request's command or reason may be before it scrolls, so its
+/// buttons stay in reach however long it is.
+const ASK_TEXT_MAX: i32 = 96;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
@@ -70,9 +82,15 @@ impl Tab {
     }
 }
 
+/// A line of text. It ellipsizes rather than widen the panel, but for the
+/// small capitals, which are short and whose letter spacing GTK leaves out
+/// when it measures an ellipsized line.
 fn label(text: &str, classes: &[&str]) -> gtk::Label {
     let l = gtk::Label::new(Some(text));
     l.set_xalign(0.0);
+    if !classes.contains(&"t-label") {
+        l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    }
     for c in classes {
         l.add_css_class(c);
     }
@@ -81,9 +99,37 @@ fn label(text: &str, classes: &[&str]) -> gtk::Label {
 
 fn wrapped(text: &str, classes: &[&str]) -> gtk::Label {
     let l = label(text, classes);
+    l.set_ellipsize(gtk::pango::EllipsizeMode::None);
     l.set_wrap(true);
     l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     l
+}
+
+/// Wrapped text that scrolls when there is too much of it.
+fn bounded(text: &str, classes: &[&str]) -> gtk::ScrolledWindow {
+    let l = wrapped(text, classes);
+    l.set_selectable(false);
+    let sw = gtk::ScrolledWindow::new();
+    sw.set_hscrollbar_policy(gtk::PolicyType::Never);
+    sw.set_propagate_natural_height(true);
+    sw.set_max_content_height(ASK_TEXT_MAX);
+    sw.set_child(Some(&l));
+    sw
+}
+
+/// The widget of that name under `root`.
+fn named(root: &impl IsA<gtk::Widget>, name: &str) -> Option<gtk::Widget> {
+    let mut child = root.as_ref().first_child();
+    while let Some(c) = child {
+        if c.widget_name() == name {
+            return Some(c);
+        }
+        if let Some(found) = named(&c, name) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
 }
 
 fn clear(b: &gtk::Box) {
@@ -104,7 +150,9 @@ fn card(classes: &[&str]) -> gtk::Box {
 /// A row of a small uppercase label and something on the right.
 fn heading(left: &str, right: &str) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    row.add_css_class("heading");
     let l = label(left, &["t-label"]);
+    l.set_ellipsize(gtk::pango::EllipsizeMode::End);
     l.set_hexpand(true);
     row.append(&l);
     if !right.is_empty() {
@@ -122,7 +170,13 @@ fn mark_row(ok: Option<bool>, text: &str, right: &str) -> gtk::Box {
         None => (DOT, "dim"),
     };
     let m = label(glyph, &["mark", class]);
+    m.set_ellipsize(gtk::pango::EllipsizeMode::None);
     m.set_valign(gtk::Align::Start);
+    m.update_property(&[gtk::accessible::Property::Label(match ok {
+        Some(true) => "ok",
+        Some(false) => "failed",
+        None => "note",
+    })]);
     row.append(&m);
     let t = label(text, &[]);
     t.set_hexpand(true);
@@ -135,6 +189,38 @@ fn mark_row(ok: Option<bool>, text: &str, right: &str) -> gtk::Box {
         row.append(&r);
     }
     row
+}
+
+/// A probe: its whole target on one line, what is wrong with it under that.
+fn probe_row(p: &tablet_core::checks::Probe, device: &str) -> gtk::Box {
+    let around = p.bypasses(device);
+    let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let ms = if p.ok {
+        format!("{} ms", p.ms)
+    } else {
+        String::new()
+    };
+    b.append(&mark_row(
+        if around { None } else { Some(p.ok) },
+        &p.target,
+        &ms,
+    ));
+    let why = if around {
+        Some(format!(
+            "answered through {}, not {device}",
+            p.via.as_deref().unwrap_or("another interface")
+        ))
+    } else if p.ok {
+        None
+    } else {
+        Some(p.error.clone().unwrap_or_else(|| "no answer".into()))
+    };
+    if let Some(w) = why {
+        let l = wrapped(&w, &["reason", if around { "wait" } else { "bad" }]);
+        l.set_margin_start(20);
+        b.append(&l);
+    }
+    b
 }
 
 fn phase_class(p: Phase) -> &'static str {
@@ -150,6 +236,7 @@ fn phase_class(p: Phase) -> &'static str {
 fn lamp_class(lamp: &str) -> &'static str {
     match lamp {
         "held" => "held",
+        "unchecked" => "plain",
         "degraded" | "connecting" | "signin" | "asking" => "wait",
         "stale" => "stale",
         "failed" | "dropped" | "broken" => "bad",
@@ -158,7 +245,7 @@ fn lamp_class(lamp: &str) -> &'static str {
 }
 
 fn set_state(w: &impl IsA<gtk::Widget>, class: &str) {
-    for c in ["held", "off", "wait", "stale", "bad"] {
+    for c in ["held", "plain", "off", "wait", "stale", "bad"] {
         w.remove_css_class(c);
     }
     w.add_css_class(class);
@@ -219,6 +306,8 @@ struct Traffic {
     last: Option<(u64, u64)>,
     /// (in, out) bytes a second, oldest first.
     rates: VecDeque<(f64, f64)>,
+    /// When the last sample was, in Unix seconds.
+    at: f64,
 }
 
 impl Traffic {
@@ -234,6 +323,15 @@ impl Traffic {
             }
         }
         self.last = Some(now);
+        self.at = tablet_core::now();
+    }
+
+    /// The busiest second.
+    fn peak(&self) -> f64 {
+        self.rates
+            .iter()
+            .map(|(i, o)| i.max(*o))
+            .fold(0.0, f64::max)
     }
 
     fn latest(&self) -> (f64, f64) {
@@ -266,6 +364,15 @@ pub struct Drawer {
     sub: gtk::Label,
     chip: gtk::Label,
     notice: gtk::Label,
+    foot: gtk::Label,
+    /// Since when there is no daemon behind this.
+    lost: Cell<Option<f64>>,
+    /// When the last snapshot came.
+    heard: Cell<f64>,
+    /// You are moving with Tab, so Enter is the focused button's.
+    tabbing: Cell<bool>,
+    /// What was pressed once and takes a second press, and when.
+    again: Cell<Option<f64>>,
     message: RefCell<Option<(String, bool)>>,
     message_timer: RefCell<Option<glib::SourceId>>,
     ask: gtk::Box,
@@ -304,6 +411,7 @@ impl Drawer {
         who.append(&sub);
         who.set_hexpand(true);
         let chip = label("off", &["chip", "off"]);
+        chip.set_ellipsize(gtk::pango::EllipsizeMode::None);
         chip.set_valign(gtk::Align::Center);
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         header.append(&lamp);
@@ -319,10 +427,14 @@ impl Drawer {
         let tabrow = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         tabrow.add_css_class("tabs");
         tabrow.set_homogeneous(true);
+        tabrow.set_accessible_role(gtk::AccessibleRole::TabList);
         let tabs: Vec<(Tab, gtk::Button)> = Tab::ALL
             .iter()
             .map(|t| {
-                let b = gtk::Button::with_label(t.label());
+                let b = gtk::Button::builder()
+                    .label(t.label())
+                    .accessible_role(gtk::AccessibleRole::Tab)
+                    .build();
                 b.set_focus_on_click(false);
                 tabrow.append(&b);
                 (*t, b)
@@ -335,10 +447,7 @@ impl Drawer {
         scroll.set_propagate_natural_height(true);
         scroll.set_child(Some(&content));
 
-        let foot = label(
-            "Enter connect \u{b7} r reconnect \u{b7} k check \u{b7} 1-4 tabs \u{b7} Esc close",
-            &["foot"],
-        );
+        let foot = wrapped("", &["foot"]);
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 12);
         panel.add_css_class("panel");
         panel.append(&header);
@@ -373,6 +482,11 @@ impl Drawer {
             sub,
             chip,
             notice,
+            foot,
+            lost: Cell::new(None),
+            heard: Cell::new(0.0),
+            tabbing: Cell::new(false),
+            again: Cell::new(None),
             message: RefCell::new(None),
             message_timer: RefCell::new(None),
             ask,
@@ -408,12 +522,15 @@ impl Drawer {
         }
         {
             let keys = gtk::EventControllerKey::new();
+            // Before whatever has the focus: a button GTK focused by itself
+            // must not swallow Enter.
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
             let w = Rc::downgrade(self);
-            keys.connect_key_pressed(move |_, key, _, _| {
+            keys.connect_key_pressed(move |_, key, _, mods| {
                 let Some(d) = w.upgrade() else {
                     return glib::Propagation::Proceed;
                 };
-                d.key(key)
+                d.key(key, mods)
             });
             self.window.add_controller(keys);
         }
@@ -434,10 +551,15 @@ impl Drawer {
             Msg::OtherDrawerOpened => self.hide(),
             Msg::Event(Event::Snapshot { snapshot }) => {
                 *self.snap.borrow_mut() = Some(*snapshot);
+                self.heard.set(tablet_core::now());
+                if self.lost.take().is_some() {
+                    self.built.borrow_mut().clear();
+                }
                 if self.visible.get() {
                     self.render();
                 }
             }
+            Msg::Lost => self.lose(),
             Msg::Event(Event::Show { anchor, tab }) => self.show(anchor, tab),
             Msg::Event(Event::Toggle { anchor, tab }) => {
                 if self.visible.get() {
@@ -520,12 +642,14 @@ impl Drawer {
     }
 
     fn flash(self: &Rc<Self>, text: String, error: bool) {
+        self.again.set(None);
         *self.message.borrow_mut() = Some((text, error));
         if let Some(id) = self.message_timer.borrow_mut().take() {
             id.remove();
         }
         let w = Rc::downgrade(self);
-        let id = glib::timeout_add_local_once(NOTICE_FOR, move || {
+        let lasts = if error { ERROR_FOR } else { NOTICE_FOR };
+        let id = glib::timeout_add_local_once(lasts, move || {
             let Some(d) = w.upgrade() else { return };
             d.message_timer.borrow_mut().take();
             d.message.borrow_mut().take();
@@ -535,60 +659,111 @@ impl Drawer {
         self.render_notice();
     }
 
-    /// The notice line: a command's message while it lasts, else a broken
-    /// config.
-    fn render_notice(&self) {
-        let config = self
-            .snap
-            .borrow()
-            .as_ref()
-            .and_then(|s| s.config_error.clone());
-        let message = self.message.borrow().clone();
-        self.notice
-            .set_visible(message.is_some() || config.is_some());
-        self.notice.remove_css_class("error");
-        match (message, config) {
-            (Some((m, err)), _) => {
-                if err {
-                    self.notice.add_css_class("error");
-                }
-                self.notice.set_label(&m);
+    /// There is no daemon behind this any more. What is shown stays, as what
+    /// it is: the last there was.
+    fn lose(self: &Rc<Self>) {
+        if self.lost.get().is_none() {
+            let at = self.heard.get();
+            self.lost
+                .set(Some(if at > 0.0 { at } else { tablet_core::now() }));
+            self.built.borrow_mut().clear();
+            if self.visible.get() {
+                self.render();
             }
-            (None, Some(e)) => {
-                self.notice.add_css_class("error");
-                self.notice.set_label(&format!(
-                    "Config problem, using the last one that worked: {e}"
-                ));
-            }
-            (None, None) => {}
         }
     }
 
-    fn key(self: &Rc<Self>, key: gdk::Key) -> glib::Propagation {
-        let ask = self
+    /// The notice line: no daemon, else a command's message while it lasts,
+    /// else a broken config or openvpn3.
+    fn render_notice(&self) {
+        let (config, broken) = self
             .snap
             .borrow()
             .as_ref()
-            .and_then(|s| s.asks.iter().find(|a| !a.accepted).map(|a| a.id));
+            .map(|s| {
+                let held = s.profiles.iter().any(|p| p.phase == Phase::Held);
+                (
+                    s.config_error.clone(),
+                    (held && s.doctor.broken()).then(|| s.doctor.summary()),
+                )
+            })
+            .unwrap_or_default();
+        let message = self.message.borrow().clone();
+        let (text, error) = match (self.lost.get(), message, config, broken) {
+            (_, Some((m, err)), _, _) => (m, err),
+            (Some(at), None, _, _) => (
+                format!(
+                    "The Tablet daemon is not answering. This is from {}.",
+                    when(at, tablet_core::now())
+                ),
+                true,
+            ),
+            (None, None, Some(e), _) => (
+                format!("Config problem, using the last one that worked: {e}"),
+                true,
+            ),
+            (None, None, None, Some(b)) => (
+                format!("This tunnel goes on, but a new one would not start: {b}"),
+                true,
+            ),
+            (None, None, None, None) => (String::new(), false),
+        };
+        self.notice.set_visible(!text.is_empty());
+        self.notice.remove_css_class("error");
+        if error {
+            self.notice.add_css_class("error");
+        }
+        self.notice.set_label(&text);
+    }
+
+    fn key(self: &Rc<Self>, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
+        use gdk::ModifierType as M;
         match key {
-            gdk::Key::Escape => self.hide(),
+            gdk::Key::Tab
+            | gdk::Key::ISO_Left_Tab
+            | gdk::Key::Up
+            | gdk::Key::Down
+            | gdk::Key::Left
+            | gdk::Key::Right => {
+                self.tabbing.set(true);
+                return glib::Propagation::Proceed;
+            }
+            gdk::Key::Escape => {
+                self.hide();
+                return glib::Propagation::Stop;
+            }
+            _ => {}
+        }
+        // Ctrl+R is not r.
+        if mods.intersects(M::CONTROL_MASK | M::ALT_MASK | M::SUPER_MASK | M::META_MASK) {
+            return glib::Propagation::Proceed;
+        }
+        let Some(s) = self.snap.borrow().clone() else {
+            return glib::Propagation::Proceed;
+        };
+        let live = self.lost.get().is_none();
+        match key {
             gdk::Key::Return | gdk::Key::KP_Enter => {
-                let primary = self
-                    .snap
-                    .borrow()
-                    .as_ref()
-                    .and_then(tablet_core::view::primary);
-                if let Some(a) = primary {
+                let on_button = self.tabbing.get()
+                    && gtk::prelude::GtkWindowExt::focus(&self.window)
+                        .is_some_and(|w| w.is::<gtk::Button>());
+                if on_button {
+                    return glib::Propagation::Proceed;
+                }
+                if live && let Some(a) = view::primary(&s) {
                     self.send(a.request);
                 }
             }
-            gdk::Key::n if ask.is_some() => {
-                if let Some(id) = ask {
-                    self.send(Request::Answer { id, connect: false });
+            gdk::Key::n if live => {
+                if let Some(a) = s.asks.iter().find(|a| !a.accepted) {
+                    self.send(Request::Answer {
+                        id: a.id,
+                        connect: false,
+                    });
                 }
             }
-            gdk::Key::r => self.send(Request::Reconnect { profile: None }),
-            gdk::Key::k => self.check(None),
+            gdk::Key::r if live => self.reconnect_key(&s),
+            gdk::Key::k if live => self.check(None),
             gdk::Key::_1 => self.set_tab(Tab::Now),
             gdk::Key::_2 => self.set_tab(Tab::Checks),
             gdk::Key::_3 => self.set_tab(Tab::Doctor),
@@ -596,6 +771,24 @@ impl Drawer {
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
+    }
+
+    /// `r`: reconnects what is in trouble at once, and a tunnel that works
+    /// with a second press.
+    fn reconnect_key(self: &Rc<Self>, s: &Snapshot) {
+        let Some((name, ask_first)) = view::reconnect_key(s) else {
+            return;
+        };
+        let now = tablet_core::now();
+        if ask_first && self.again.get().is_none_or(|at| now - at > AGAIN_FOR) {
+            self.flash(format!("Press r again to reconnect {name}"), false);
+            self.again.set(Some(now));
+            return;
+        }
+        self.again.set(None);
+        self.send(Request::Reconnect {
+            profile: Some(name),
+        });
     }
 
     fn check(self: &Rc<Self>, profile: Option<String>) {
@@ -628,6 +821,15 @@ impl Drawer {
         {
             self.window.set_monitor(Some(&m));
         }
+        self.spring.set_motion(Motion {
+            // Out of the bar, whichever edge it is on.
+            from_dy: match anchor.as_ref().map(|a| a.edge) {
+                Some(bar_anchor::Edge::Top) => -Motion::PANEL.from_dy,
+                Some(bar_anchor::Edge::Left | bar_anchor::Edge::Right) => 0.0,
+                _ => Motion::PANEL.from_dy,
+            },
+            ..Motion::PANEL
+        });
         self.stage.set_anchor(anchor);
         let was_visible = self.visible.replace(true);
         // Open on the tab that was asked for, else on what needs you:
@@ -643,11 +845,20 @@ impl Drawer {
             self.tab
                 .set(asked.unwrap_or(if broken { Tab::Doctor } else { Tab::Now }));
             self.built.borrow_mut().clear();
-            self.graphs.borrow_mut().clear();
+            self.tabbing.set(false);
+            self.again.set(None);
+            // A minute with a hole in it is not a minute.
+            let now = tablet_core::now();
+            self.graphs.borrow_mut().retain(|_, t| now - t.at < 5.0);
         }
         self.render();
         self.window.set_visible(true);
         self.window.present();
+        if !was_visible {
+            // GTK focuses the first button by itself; nothing is focused
+            // until you move there.
+            gtk::prelude::GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
+        }
         if !was_visible {
             self.spring.play_in(0);
             send_quiet(Request::BoardVisible { visible: true });
@@ -671,7 +882,14 @@ impl Drawer {
 
     /// Every second while open: samples the tunnels' traffic, redraws the
     /// graphs and moves the clocks.
-    fn tick(&self) {
+    fn tick(self: &Rc<Self>) {
+        if self.lost.get().is_none()
+            && self.heard.get() > 0.0
+            && tablet_core::now() - self.heard.get() > QUIET_FOR
+        {
+            self.lose();
+            return;
+        }
         let devices: Vec<String> = self
             .snap
             .borrow()
@@ -695,7 +913,8 @@ impl Drawer {
         for a in self.areas.borrow().iter() {
             a.queue_draw();
         }
-        let now = tablet_core::now();
+        // The clocks stop with the daemon.
+        let now = self.lost.get().unwrap_or_else(tablet_core::now);
         for t in self.tickers.borrow().iter() {
             t.label.set_label(&(t.text)(now));
         }
@@ -708,11 +927,13 @@ impl Drawer {
         self.render_header(&s);
         self.render_notice();
         for (tab, b) in &self.tabs {
-            if *tab == self.tab.get() {
+            let on = *tab == self.tab.get();
+            if on {
                 b.add_css_class("on");
             } else {
                 b.remove_css_class("on");
             }
+            b.update_state(&[gtk::accessible::State::Selected(Some(on))]);
             if *tab == Tab::Doctor {
                 if s.doctor.broken() {
                     b.add_css_class("alert");
@@ -728,6 +949,9 @@ impl Drawer {
             return;
         }
         *self.built.borrow_mut() = sig;
+        let focused = gtk::prelude::GtkWindowExt::focus(&self.window)
+            .map(|w| w.widget_name().to_string())
+            .filter(|n| n.contains(':'));
         self.tickers.borrow_mut().clear();
         self.areas.borrow_mut().clear();
         self.render_ask(&s);
@@ -738,46 +962,40 @@ impl Drawer {
             Tab::Doctor => self.render_doctor(&s),
             Tab::History => self.render_history(&s),
         }
+        if let Some(name) = focused {
+            // Back on the same button, or on none: never on its neighbor.
+            let same = named(&self.ask, &name).or_else(|| named(&self.content, &name));
+            if same.is_none_or(|w| !w.grab_focus()) {
+                gtk::prelude::GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
+            }
+        }
         self.tick();
     }
 
     fn render_header(&self, s: &Snapshot) {
-        let class = lamp_class(&s.lamp);
+        let (class, chip) = match self.lost.get() {
+            Some(_) => ("off", "offline".to_string()),
+            None => (lamp_class(&s.lamp), view::chip(s)),
+        };
         set_state(&self.lamp, class);
         set_state(&self.chip, class);
-        self.chip.set_label(match s.lamp.as_str() {
-            "held" => "held",
-            "degraded" => "dns missing",
-            "connecting" => "connecting",
-            "signin" => "sign in",
-            "asking" => "asked",
-            "stale" => "stale",
-            "failed" => "failed",
-            "dropped" => "dropped",
-            "broken" => "openvpn3 broken",
-            _ => "off",
-        });
-        let addresses = self.cfg.borrow().drawer.addresses;
-        let sub = match s.default_profile() {
-            Some(p) => {
-                let server = p
-                    .session
-                    .as_ref()
-                    .map(|x| x.server.clone())
-                    .unwrap_or_default();
-                let mut t = p.name.clone();
-                if addresses && !server.is_empty() {
-                    t.push_str(&format!(" \u{b7} {server}"));
-                }
-                if s.profiles.len() > 1 {
-                    t.push_str(&format!(" \u{b7} {} profiles", s.profiles.len()));
-                }
-                t
-            }
-            None if !s.others.is_empty() => format!("{} session without a profile", s.others.len()),
-            None => "no profiles yet".into(),
-        };
+        self.chip.set_label(&chip);
+        self.lamp
+            .update_property(&[gtk::accessible::Property::Label(&chip)]);
+        let mut sub = view::subtitle(s);
+        if self.cfg.borrow().drawer.addresses
+            && let Some(server) = view::subject(s)
+                .and_then(|p| p.session.as_ref())
+                .map(|x| x.server.as_str())
+                .filter(|x| !x.is_empty())
+        {
+            sub.push_str(&format!(" \u{b7} {server}"));
+        }
         self.sub.set_label(&sub);
+        self.foot.set_label(&match self.lost.get() {
+            Some(_) => "1-4 tabs \u{b7} Esc close".into(),
+            None => view::footer(s),
+        });
     }
 
     fn render_ask(self: &Rc<Self>, s: &Snapshot) {
@@ -815,14 +1033,16 @@ impl Drawer {
         };
         c.append(&wrapped(&format!("{who} wants {}", a.profile), &["title"]));
         if !a.command.is_empty() {
-            let cmd = wrapped(&format!("$ {}", a.command), &["mono"]);
-            c.append(&cmd);
+            c.append(&bounded(&format!("$ {}", a.command), &["mono"]));
         }
         if !a.cwd.is_empty() {
-            c.append(&wrapped(&format!("in {}", tilde(&a.cwd)), &["dim"]));
+            let cwd = label(&format!("in {}", tilde(&a.cwd)), &["dim"]);
+            cwd.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            cwd.set_tooltip_text(Some(&a.cwd));
+            c.append(&cwd);
         }
         if !a.reason.is_empty() {
-            c.append(&wrapped(
+            c.append(&bounded(
                 &format!(
                     "\u{201c}{}\u{201d} (the agent's reason, unverified)",
                     a.reason
@@ -834,75 +1054,163 @@ impl Drawer {
         btns.add_css_class("buttons");
         let id = a.id;
         btns.append(&self.button(
-            &format!("Connect {}", a.profile),
-            true,
-            Request::Answer { id, connect: true },
+            &format!("ask:{id}:yes"),
+            &view::Button {
+                label: format!("Connect {}", a.profile),
+                act: Act::Send(Request::Answer { id, connect: true }),
+                primary: true,
+                enabled: true,
+            },
         ));
-        btns.append(&self.button("Not now", false, Request::Answer { id, connect: false }));
+        btns.append(&self.button(
+            &format!("ask:{id}:no"),
+            &view::Button {
+                label: "Not now".into(),
+                act: Act::Send(Request::Answer { id, connect: false }),
+                primary: false,
+                enabled: true,
+            },
+        ));
         c.append(&btns);
-        if waiting.len() > 1 {
-            c.append(&label(&format!("and {} more", waiting.len() - 1), &["dim"]));
+        for more in waiting.iter().skip(1).take(3) {
+            let who = if more.requester.is_empty() {
+                "an agent"
+            } else {
+                &more.requester
+            };
+            c.append(&label(
+                &format!("then {who} wants {}", more.profile),
+                &["dim"],
+            ));
+        }
+        if waiting.len() > 4 {
+            c.append(&label(&format!("and {} more", waiting.len() - 4), &["dim"]));
         }
         self.ask.append(&c);
     }
 
-    fn button(self: &Rc<Self>, text: &str, primary: bool, req: Request) -> gtk::Button {
-        let b = gtk::Button::with_label(text);
-        b.set_focus_on_click(false);
-        if primary {
-            b.add_css_class("primary");
+    /// A button of the view. `name` tells it apart across rebuilds, so the
+    /// focus stays on it.
+    fn button(self: &Rc<Self>, name: &str, b: &view::Button) -> gtk::Button {
+        let w = gtk::Button::with_label(&b.label);
+        w.set_widget_name(name);
+        w.set_focus_on_click(false);
+        w.set_sensitive(b.enabled && self.lost.get().is_none());
+        if b.primary {
+            w.add_css_class("primary");
         }
-        let w = Rc::downgrade(self);
-        b.connect_clicked(move |_| {
-            if let Some(d) = w.upgrade() {
-                d.send(req.clone());
+        let me = Rc::downgrade(self);
+        let act = b.act.clone();
+        w.connect_clicked(move |w| {
+            let Some(d) = me.upgrade() else { return };
+            match &act {
+                Act::Send(req) => d.send(req.clone()),
+                Act::Check(p) => d.check(Some(p.clone())),
+                Act::Copy(text) => {
+                    w.clipboard().set_text(text);
+                    d.flash(format!("Copied: {text}"), false);
+                }
             }
         });
-        b
+        w
     }
 
-    fn check_button(self: &Rc<Self>, profile: Option<String>) -> gtk::Button {
-        let b = gtk::Button::with_label("Check now");
-        b.set_focus_on_click(false);
-        let w = Rc::downgrade(self);
-        b.connect_clicked(move |_| {
-            if let Some(d) = w.upgrade() {
-                d.check(profile.clone());
-            }
-        });
-        b
+    fn plain_button(self: &Rc<Self>, name: &str, text: &str, req: Request) -> gtk::Button {
+        self.button(
+            name,
+            &view::Button {
+                label: text.into(),
+                act: Act::Send(req),
+                primary: false,
+                enabled: true,
+            },
+        )
+    }
+
+    /// A profile's row of buttons, or `None` when it has none.
+    fn profile_buttons(self: &Rc<Self>, s: &Snapshot, p: &ProfileView) -> Option<gtk::Box> {
+        let terminal = !self.cfg.borrow().doctor.terminal.trim().is_empty();
+        let primary = view::primary(s);
+        let list = view::buttons(p, primary.as_ref(), terminal);
+        if list.is_empty() {
+            return None;
+        }
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        row.add_css_class("buttons");
+        for b in &list {
+            // By what it does: its label changes while it does it.
+            let what = match &b.act {
+                Act::Send(Request::Disconnect { .. }) => "end",
+                Act::Send(Request::Reconnect { .. }) => "reconnect",
+                Act::Check(_) => "check",
+                Act::Copy(_) => "copy",
+                Act::Send(_) => b.label.as_str(),
+            };
+            row.append(&self.button(&format!("{}:{what}", p.name), b));
+        }
+        Some(row)
     }
 
     fn render_now(self: &Rc<Self>, s: &Snapshot) {
-        if s.profiles.is_empty() {
+        if s.profiles.is_empty() && s.config_error.is_some() {
             let c = card(&[]);
             c.append(&wrapped(
-                "No profiles yet. Add a [[profile]] with a name and its .ovpn file to ~/.config/tablet/config.toml, and the lamp connects it.",
+                "The config cannot be used, so there are no profiles. Fix what it says above; it is read again when you save it.",
+                &[],
+            ));
+            self.content.append(&c);
+        } else if s.profiles.is_empty() {
+            let c = card(&[]);
+            c.append(&wrapped(
+                "No profiles yet. Add a [[profile]] with a name and its .ovpn file to ~/.config/tablet/config.toml, and this is where you connect it.",
                 &[],
             ));
             self.content.append(&c);
         }
-        for p in &s.profiles {
-            self.content.append(&self.profile_card(p));
+        // One card for each profile there is something to say about; the
+        // others are a line each, unless there is only the one.
+        let quiet = |p: &ProfileView| p.phase == Phase::Off && s.profiles.len() > 1;
+        for p in view::ordered(s).into_iter().filter(|p| !quiet(p)) {
+            self.content.append(&self.profile_card(s, p));
         }
         for o in &s.others {
             let c = card(&[]);
             c.append(&heading("SESSION WITHOUT A PROFILE", ""));
             c.append(&wrapped(&o.config_name, &["mono"]));
             c.append(&wrapped(&o.status.describe(), &["dim"]));
-            c.append(&self.button(
+            let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            btns.add_css_class("buttons");
+            btns.append(&self.plain_button(
+                &format!("{}:end", o.path),
                 "Disconnect",
-                false,
                 Request::Disconnect {
                     profile: None,
                     session: Some(o.path.clone()),
                 },
             ));
+            c.append(&btns);
+            self.content.append(&c);
+        }
+        let off: Vec<&ProfileView> = s.profiles.iter().filter(|p| quiet(p)).collect();
+        if !off.is_empty() {
+            let c = card(&[]);
+            c.append(&heading("OFF", ""));
+            for p in off {
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let l = label(&p.name, &[]);
+                l.set_hexpand(true);
+                l.set_tooltip_text(Some(&p.ovpn));
+                row.append(&l);
+                if let Some(b) = self.profile_buttons(s, p) {
+                    row.append(&b);
+                }
+                c.append(&row);
+            }
             self.content.append(&c);
         }
     }
 
-    fn profile_card(self: &Rc<Self>, p: &ProfileView) -> gtk::Box {
+    fn profile_card(self: &Rc<Self>, s: &Snapshot, p: &ProfileView) -> gtk::Box {
         let c = card(&[phase_class(p.phase)]);
         let name = if p.default {
             format!("{} \u{b7} DEFAULT", p.name.to_uppercase())
@@ -910,30 +1218,20 @@ impl Drawer {
             p.name.to_uppercase()
         };
         let head = heading(&name, "");
-        let phase = label(p.phase.label(), &["t-label", "phase", phase_class(p.phase)]);
-        head.append(&phase);
+        if p.phase == Phase::Off {
+            head.append(&label(p.phase.label(), &["t-label", "phase", "off"]));
+        }
         c.append(&head);
 
-        // The big line: how long it has been held, or since when it is
-        // in trouble.
-        let big = label("", &["big", phase_class(p.phase)]);
-        let (connected, since, ph) = (p.connected_at, p.since, p.phase);
-        let text: Box<dyn Fn(f64) -> String> = match ph {
-            Phase::Held | Phase::Stale | Phase::Reconnecting if connected.is_some() => {
-                let at = connected.unwrap_or_default();
-                Box::new(move |now| span(now - at))
-            }
-            Phase::Off => Box::new(|_| "off".into()),
-            Phase::SignIn => Box::new(|_| "waiting on you".into()),
-            Phase::Starting => Box::new(move |now| format!("{}\u{2026}", span(now - since))),
-            _ => Box::new(move |now| when(since, now)),
-        };
-        big.set_label(&text(tablet_core::now()));
-        self.tickers.borrow_mut().push(Ticker {
-            label: big.clone(),
-            text,
-        });
-        c.append(&big);
+        if let Some(text) = view::headline(p, tablet_core::now()) {
+            let big = label(&text, &["big", phase_class(p.phase)]);
+            let view = p.clone();
+            self.tickers.borrow_mut().push(Ticker {
+                label: big.clone(),
+                text: Box::new(move |now| view::headline(&view, now).unwrap_or_default()),
+            });
+            c.append(&big);
+        }
 
         if let Some(sess) = &p.session {
             let mut bits = vec![];
@@ -947,31 +1245,52 @@ impl Drawer {
                     bits.push(proto.clone());
                 }
             }
-            if sess.created > 0.0 {
-                bits.push(format!(
+            match p.connected_at {
+                Some(at) if p.phase != Phase::Held => {
+                    bits.push(format!("connected {}", when(at, tablet_core::now())));
+                }
+                _ if sess.created > 0.0 => bits.push(format!(
                     "session from {}",
                     when(sess.created, tablet_core::now())
-                ));
+                )),
+                _ => {}
             }
             if !bits.is_empty() {
                 c.append(&label(&bits.join(" \u{b7} "), &["dim"]));
             }
         } else if p.phase == Phase::Off {
-            c.append(&label(&p.ovpn, &["dim", "mono"]));
+            let file = label(&p.ovpn, &["dim", "mono"]);
+            file.set_ellipsize(gtk::pango::EllipsizeMode::Start);
+            file.set_tooltip_text(Some(&p.ovpn));
+            c.append(&file);
         }
         if let Some(r) = &p.reason
             && p.phase != Phase::Held
         {
             c.append(&wrapped(r, &["reason", phase_class(p.phase)]));
         }
-        if p.phase == Phase::Held
-            && let Some(ch) = &p.checks
-            && !ch.dns_missing.is_empty()
-        {
+        if p.phase == Phase::SignIn && p.signin_url.is_none() {
             c.append(&wrapped(
-                &format!("DNS is missing {}", ch.dns_missing.join(", ")),
-                &["reason", "wait"],
+                &format!(
+                    "openvpn3 wants a username, a password, a code or a card, and asks for it in a terminal: {}",
+                    view::SIGN_IN_BY_HAND
+                ),
+                &["reason"],
             ));
+        }
+        if p.phase == Phase::Held {
+            let found = p.checks.as_ref().and_then(|ch| p.health.describe(ch));
+            let text = match (found, &p.checks, p.health) {
+                (Some(f), _, _) => Some((f, "wait")),
+                (None, None, _) => Some(("not checked yet".into(), "dim")),
+                (None, Some(_), tablet_core::checks::Health::Unchecked) => {
+                    Some(("no probes, so nothing proves that it works".into(), "dim"))
+                }
+                _ => None,
+            };
+            if let Some((t, class)) = text {
+                c.append(&wrapped(&t, &["reason", class]));
+            }
         }
 
         // Traffic, while there is a device to read.
@@ -1036,105 +1355,50 @@ impl Drawer {
             c.append(&stats);
         }
 
-        let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        btns.add_css_class("buttons");
-        let name = Some(p.name.clone());
-        match p.phase {
-            Phase::Off => {
-                btns.append(&self.button("Connect", true, Request::Connect { profile: name }));
-            }
-            Phase::Held => {
-                btns.append(&self.button(
-                    "Disconnect",
-                    false,
-                    Request::Disconnect {
-                        profile: name.clone(),
-                        session: None,
-                    },
-                ));
-                btns.append(&self.button(
-                    "Reconnect",
-                    false,
-                    Request::Reconnect {
-                        profile: name.clone(),
-                    },
-                ));
-                btns.append(&self.check_button(name));
-            }
-            Phase::Stale => {
-                btns.append(&self.button(
-                    "Reconnect",
-                    true,
-                    Request::Reconnect {
-                        profile: name.clone(),
-                    },
-                ));
-                btns.append(&self.check_button(name.clone()));
-                btns.append(&self.button(
-                    "Disconnect",
-                    false,
-                    Request::Disconnect {
-                        profile: name,
-                        session: None,
-                    },
-                ));
-            }
-            Phase::Failed | Phase::Dropped => {
-                btns.append(&self.button(
-                    "Reconnect",
-                    true,
-                    Request::Reconnect {
-                        profile: name.clone(),
-                    },
-                ));
-                btns.append(&self.button("Dismiss", false, Request::Ack { profile: name }));
-            }
-            Phase::SignIn => {
-                if p.signin_url.is_some() {
-                    btns.append(&self.button(
-                        "Open sign-in",
-                        true,
-                        Request::OpenSignIn {
-                            profile: name.clone(),
-                        },
-                    ));
-                }
-                btns.append(&self.button(
-                    "Cancel",
-                    false,
-                    Request::Disconnect {
-                        profile: name,
-                        session: None,
-                    },
-                ));
-            }
-            Phase::Starting | Phase::Reconnecting => {
-                btns.append(&self.button(
-                    "Cancel",
-                    false,
-                    Request::Disconnect {
-                        profile: name,
-                        session: None,
-                    },
-                ));
-            }
+        if let Some(b) = self.profile_buttons(s, p) {
+            c.append(&b);
         }
-        c.append(&btns);
         c
     }
 
     /// The last minute of a device's traffic: in as a filled area in the
     /// accent, out as a line.
-    fn graph(&self, dev: &str) -> gtk::DrawingArea {
+    fn graph(&self, dev: &str) -> gtk::Overlay {
         let area = gtk::DrawingArea::new();
         area.add_css_class("graph");
         area.set_content_height(38);
         area.set_hexpand(true);
         let g = self.graphs.clone();
         let dev = dev.to_string();
+        let over = gtk::Overlay::new();
+        over.set_child(Some(&area));
+        let peak = label("", &["dim", "peak", "num"]);
+        peak.set_halign(gtk::Align::Start);
+        peak.set_valign(gtk::Align::Start);
+        over.add_overlay(&peak);
+        {
+            let (g, dev) = (self.graphs.clone(), dev.clone());
+            self.tickers.borrow_mut().push(Ticker {
+                label: peak,
+                text: Box::new(move |_| {
+                    g.borrow()
+                        .get(&dev)
+                        .map(|t| t.peak())
+                        .filter(|p| *p > 0.0)
+                        .map(|p| format!("last minute, peak {}", rate(p)))
+                        .unwrap_or_else(|| "last minute".into())
+                }),
+            });
+        }
         area.set_draw_func(move |area, cr, w, h| {
             let (w, h) = (w as f64, h as f64);
             let fg = area.color();
+            // The floor, so an empty graph is one that is quiet.
+            cr.set_line_width(1.0);
+            cr.set_source_rgba(fg.red() as f64, fg.green() as f64, fg.blue() as f64, 0.25);
+            cr.move_to(0.0, h - 0.5);
+            cr.line_to(w, h - 0.5);
+            let _ = cr.stroke();
             let graphs = g.borrow();
             let Some(t) = graphs.get(&dev) else { return };
             let pts: Vec<(f64, f64)> = t.rates.iter().copied().collect();
@@ -1180,8 +1444,8 @@ impl Drawer {
             }
             let _ = cr.stroke();
         });
-        self.areas.borrow_mut().push(area.clone());
-        area
+        self.areas.borrow_mut().push(area);
+        over
     }
 
     fn render_checks(self: &Rc<Self>, s: &Snapshot) {
@@ -1213,12 +1477,18 @@ impl Drawer {
             match &p.checks {
                 Some(ch) if !ch.probes.is_empty() => {
                     for pr in &ch.probes {
-                        let right = if pr.ok { format!("{} ms", pr.ms) } else { pr.error.clone().unwrap_or_default() };
-                        c.append(&mark_row(Some(pr.ok), &pr.target, &right));
+                        c.append(&probe_row(pr, &ch.device));
                     }
                 }
                 Some(_) => c.append(&wrapped("This profile names no probes; add some to tell a stale tunnel from an idle one.", &["dim"])),
-                None => c.append(&label(if p.busy.as_deref() == Some("checking") { "checking\u{2026}" } else { "waiting for the first check" }, &["dim"])),
+                None => c.append(&label(
+                    match (p.busy.as_deref(), p.phase) {
+                        (Some("checking"), _) => "checking\u{2026}",
+                        (_, Phase::Held | Phase::Stale) => "waiting for the first check",
+                        _ => "nothing is checked while it is not connected",
+                    },
+                    &["dim"],
+                )),
             }
             if let Some(ch) = &p.checks
                 && let Some(dev) = p
@@ -1231,23 +1501,28 @@ impl Drawer {
                     c.append(&heading(&format!("DNS ON {}", dev.to_uppercase()), ""));
                     match &ch.dns {
                         Some(dns) => {
-                            let servers = if dns.servers.is_empty() {
-                                "no resolvers".to_string()
-                            } else {
-                                dns.servers.join(" ")
-                            };
-                            let domains = if dns.domains.is_empty() {
-                                "no domains".to_string()
-                            } else {
-                                dns.domains.join(" ")
-                            };
-                            let missing_server =
-                                ch.dns_missing.iter().any(|m| m.starts_with("resolver"));
-                            let missing_zone = ch.dns_missing.iter().any(|m| m.starts_with("zone"));
-                            c.append(&mark_row(Some(!missing_server), &servers, "resolvers"));
-                            c.append(&mark_row(Some(!missing_zone), &domains, "domains"));
+                            let missing =
+                                |what: &str| ch.dns_missing.iter().any(|m| m.contains(what));
+                            for (have, what, right) in [
+                                (&dns.servers, "resolver", "resolvers"),
+                                (&dns.domains, "zone", "domains"),
+                            ] {
+                                if !have.is_empty() {
+                                    c.append(&mark_row(
+                                        (!missing(what)).then_some(true),
+                                        &have.join(" "),
+                                        right,
+                                    ));
+                                }
+                            }
                             for m in &ch.dns_missing {
                                 c.append(&mark_row(Some(false), &format!("missing {m}"), ""));
+                            }
+                            if dns.servers.is_empty()
+                                && dns.domains.is_empty()
+                                && ch.dns_missing.is_empty()
+                            {
+                                c.append(&label("nothing set, and nothing expected", &["dim"]));
                             }
                             if ch.dns_applied {
                                 c.append(&label("Tablet set these itself (apply_dns)", &["dim"]));
@@ -1277,14 +1552,15 @@ impl Drawer {
                     ),
                     "transport",
                 ));
-                c.append(&mark_row(
-                    Some(p.silent_for.is_none()),
-                    &match p.silent_for {
-                        Some(q) => format!("nothing from the server for {}", span(q)),
-                        None => "the server is talking".into(),
-                    },
-                    "",
-                ));
+                let (talks, text) = match (p.silent_for, p.phase) {
+                    (Some(q), _) => (
+                        Some(false),
+                        format!("nothing from the server for {}", span(q)),
+                    ),
+                    (None, Phase::Held) => (Some(true), "the server is talking".into()),
+                    _ => (None, "not up, so the server says nothing".into()),
+                };
+                c.append(&mark_row(talks, &text, ""));
                 c.append(&mark_row(
                     None,
                     &format!(
@@ -1296,16 +1572,31 @@ impl Drawer {
                 ));
                 if sess.stat("AUTH_FAILED") > 0 {
                     c.append(&mark_row(
-                        Some(false),
+                        (!p.phase.up()).then_some(false),
                         "the server refused a sign-in",
                         "AUTH_FAILED",
                     ));
                 }
             }
-            let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            btns.add_css_class("buttons");
-            btns.append(&self.check_button(Some(p.name.clone())));
-            c.append(&btns);
+            if matches!(p.phase, Phase::Held | Phase::Stale) {
+                let checking = p.busy.as_deref() == Some("checking");
+                let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                btns.add_css_class("buttons");
+                btns.append(&self.button(
+                    &format!("{}:check", p.name),
+                    &view::Button {
+                        label: if checking {
+                            "Checking\u{2026}".into()
+                        } else {
+                            "Check now".into()
+                        },
+                        act: Act::Check(p.name.clone()),
+                        primary: false,
+                        enabled: !checking,
+                    },
+                ));
+                c.append(&btns);
+            }
             self.content.append(&c);
         }
     }
@@ -1314,25 +1605,20 @@ impl Drawer {
         let d = &s.doctor;
         let c = card(&[if d.broken() { "bad" } else { "plain" }]);
         let row = heading("OPENVPN3", "");
-        let state = if d.not_installed {
-            "NOT FOUND"
+        let (state, class) = if d.unsupported.is_some() {
+            ("NO DRIVER", "off")
+        } else if d.not_installed {
+            ("NOT FOUND", "bad")
         } else if d.broken() {
-            "BROKEN"
+            ("BROKEN", "bad")
+        } else if !d.outdated.is_empty() {
+            ("OUTDATED", "wait")
+        } else if d.checked == 0 {
+            ("NOT CHECKED", "off")
         } else {
-            "FINE"
+            ("FINE", "held")
         };
-        row.append(&label(
-            state,
-            &[
-                "t-label",
-                "phase",
-                if d.broken() || d.not_installed {
-                    "bad"
-                } else {
-                    "held"
-                },
-            ],
-        ));
+        row.append(&label(state, &["t-label", "phase", class]));
         c.append(&row);
         c.append(&wrapped(&d.summary(), &[]));
         if d.at > 0.0 {
@@ -1357,9 +1643,17 @@ impl Drawer {
         let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         btns.add_css_class("buttons");
         if d.broken() && !self.cfg.borrow().doctor.repair.trim().is_empty() {
-            btns.append(&self.button("Repair", true, Request::Repair));
+            btns.append(&self.button(
+                "doctor:repair",
+                &view::Button {
+                    label: "Repair".into(),
+                    act: Act::Send(Request::Repair),
+                    primary: view::primary(s).is_none_or(|a| a.short != "accept"),
+                    enabled: true,
+                },
+            ));
         }
-        btns.append(&self.button("Look again", false, Request::Doctor));
+        btns.append(&self.plain_button("doctor:look", "Look again", Request::Doctor));
         c.append(&btns);
         self.content.append(&c);
 
@@ -1378,7 +1672,7 @@ impl Drawer {
             )),
         }
         cfgc.append(&mark_row(
-            Some(s.openvpn3 || s.profiles.iter().all(|p| p.session.is_none())),
+            s.openvpn3.then_some(true),
             if s.openvpn3 {
                 "session manager running"
             } else {
@@ -1395,11 +1689,8 @@ impl Drawer {
         if s.history.is_empty() {
             c.append(&label("Nothing yet.", &["dim"]));
         }
-        for e in s.history.iter().take(30) {
+        for e in &s.history {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            let t = label(&short_when(e.at, s.now), &["dim", "num", "when"]);
-            t.set_width_chars(9);
-            row.append(&t);
             let class = match e.what.as_str() {
                 "connected" | "reconnected" | "recovered" | "repaired" => "held",
                 "stale" => "stale",
@@ -1408,18 +1699,21 @@ impl Drawer {
                 _ => "off",
             };
             let who = if e.profile.is_empty() {
-                "openvpn3".to_string()
+                "openvpn3"
             } else {
-                e.profile.clone()
+                &e.profile
             };
-            let w = label(&format!("{who} {}", e.what), &["what", class]);
+            let w = label(
+                &format!("{who} {}", tablet_core::text::happened(&e.what)),
+                &["what", class],
+            );
+            w.set_hexpand(true);
             row.append(&w);
-            let detail = label(&e.detail, &["dim"]);
-            detail.set_hexpand(true);
-            detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            detail.set_tooltip_text(Some(&e.detail));
-            row.append(&detail);
+            row.append(&label(&when(e.at, s.now), &["dim", "num"]));
             c.append(&row);
+            if !e.detail.is_empty() {
+                c.append(&wrapped(&e.detail, &["dim", "reason"]));
+            }
         }
         self.content.append(&c);
     }

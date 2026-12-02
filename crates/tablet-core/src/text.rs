@@ -8,6 +8,14 @@ pub fn escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// A history entry's kind, as the drawer and the CLI say it.
+pub fn happened(what: &str) -> &str {
+    match what {
+        "signin" => "sign in",
+        w => w,
+    }
+}
+
 /// A length of time, short: `41s`, `3m`, `2h 14m`, `3d 4h`.
 pub fn span(secs: f64) -> String {
     let s = secs.max(0.0) as u64;

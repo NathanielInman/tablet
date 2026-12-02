@@ -78,12 +78,12 @@ That script is what Tablet replaces.
 
 ## What's in the drawer
 
-**Now** has a card per profile: how long it has been held (or since when it
-is in trouble, and why), the tunnel's interface, a graph of the last minute
-of traffic, how many probes answered, and the buttons that fit the state:
-Connect, Disconnect, Reconnect, Check now, Open sign-in, Dismiss. An agent's
-request sits above the tabs with its command, directory and its own
-(unverified) reason. **Checks** lists each probe with its time or its error,
+**Now** has a card per profile, trouble first: how long it has been held (or
+stale, or since when it is down, and why), the tunnel's interface, a graph of
+the last minute of traffic, how many probes answered, and the buttons that
+fit the state: Connect, Disconnect, Reconnect, Check now, Open sign-in,
+Dismiss. An agent's request sits above the tabs with its command, directory
+and its own (unverified) reason. **Checks** lists each probe with its time or its error,
 the resolvers and domains on the tunnel's link, and openvpn3's counters
 (bytes in and out, keepalive timeouts, reconnects, refused sign-ins).
 **Doctor** is openvpn3's health and the setup. **History** is what happened,
@@ -91,7 +91,8 @@ newest first, kept in `~/.local/state/tablet/history.jsonl`.
 
 <kbd>Enter</kbd> presses the panel's primary button when there is one (accept
 a waiting request, connect, reconnect what is in trouble, open a sign-in
-page) and never ends a tunnel that works, <kbd>r</kbd> reconnects, <kbd>k</kbd> checks now,
+page) and never ends a tunnel that works, <kbd>r</kbd> reconnects (twice for
+a tunnel that works), <kbd>k</kbd> checks now,
 <kbd>1</kbd> to <kbd>4</kbd> switch tabs, and <kbd>Esc</kbd> or a click
 outside closes it.
 

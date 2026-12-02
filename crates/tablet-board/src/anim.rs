@@ -50,6 +50,9 @@ mod imp {
         /// Closing uses a quick ease instead of the spring.
         pub closing: Cell<Option<(i64, f64)>>,
         pub on_done: RefCell<Option<Box<dyn Fn()>>>,
+        /// Counts the motions begun, so the timer of an old close never ends
+        /// a new one.
+        pub run: Cell<u64>,
     }
 
     impl Default for Spring {
@@ -66,6 +69,7 @@ mod imp {
                 ticking: Cell::new(false),
                 closing: Cell::new(None),
                 on_done: RefCell::new(None),
+                run: Cell::new(0),
             }
         }
     }
@@ -153,7 +157,10 @@ impl Spring {
     /// Runs the open motion from nothing, optionally after a delay.
     pub fn play_in(&self, delay_ms: u32) {
         let imp = self.imp();
+        imp.run.set(imp.run.get() + 1);
+        imp.on_done.borrow_mut().take();
         if !animations_enabled() {
+            imp.closing.set(None);
             imp.progress.set(1.0);
             self.queue_draw();
             return;
@@ -177,6 +184,8 @@ impl Spring {
             done();
             return;
         }
+        imp.run.set(imp.run.get() + 1);
+        let run = imp.run.get();
         *imp.on_done.borrow_mut() = Some(Box::new(done));
         imp.closing.set(Some((0, imp.progress.get())));
         self.ensure_ticking();
@@ -186,6 +195,9 @@ impl Spring {
         glib::timeout_add_local_once(std::time::Duration::from_millis(400), move || {
             let Some(w) = weak.upgrade() else { return };
             let imp = w.imp();
+            if imp.run.get() != run {
+                return;
+            }
             let pending = imp.on_done.borrow_mut().take();
             if let Some(done) = pending {
                 imp.closing.set(None);

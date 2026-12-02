@@ -1278,6 +1278,26 @@ fn ask(d: &Shared, a: Ask, timeout: Duration, client: &Stream) -> Reply {
     }
 }
 
+/// Opens the terminal on openvpn3's own questions: a username and password,
+/// a one-time code or a smart card, which openvpn3 asks for and Tablet never
+/// sees.
+fn sign_in_by_hand(d: &Shared) -> Result<String> {
+    let cfg = d.lock().m.cfg.clone();
+    let openvpn3 = &cfg.openvpn3.command;
+    if cfg.doctor.terminal.trim().is_empty() {
+        return Err(anyhow!(
+            "run `{openvpn3} session-auth` in a terminal (or set doctor.terminal)"
+        ));
+    }
+    open_with(
+        &cfg.doctor.terminal,
+        &format!(
+            "{openvpn3} session-auth && printf 'Auth request ID: ' && read -r id && {openvpn3} session-auth --auth-req \"$id\""
+        ),
+    )?;
+    Ok("openvpn3 is asking in the terminal".into())
+}
+
 /// Runs `doctor.repair`, in `doctor.terminal` when one is set, then looks
 /// again.
 fn repair(d: &Shared) -> Result<String> {
@@ -1538,6 +1558,7 @@ fn handle(d: Shared, stream: Stream, guard: Guard) {
                 examine(&d);
                 snapshot_reply(&d)
             }
+            Request::SignInByHand => result(sign_in_by_hand(&d)),
             Request::Repair => result(repair(&d)),
         };
         if !send_line(

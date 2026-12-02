@@ -28,8 +28,11 @@ this is the spec.
   reads them.
 - **Not a privacy VPN switcher.** One lamp for the tunnels you need for work.
 - **No credentials.** Web sign-in happens in the browser openvpn3 opens;
-  Tablet only opens the same page again on request. Profiles that need a
-  password use openvpn3's own prompt.
+  Tablet only opens the same page again on request. A username and password,
+  a one-time code or a smart card is openvpn3's to ask for, in a terminal:
+  Tablet says so, copies `openvpn3 session-auth`, or runs it in
+  `doctor.terminal`. `session-start` runs with its input closed, so a profile
+  that must be given a password as it starts is started by hand.
 
 ## Architecture
 
@@ -375,22 +378,40 @@ replace it first, the bar re-executes itself, and the drawer exits on
 As in Tannoy: `tablet toggle` asks the compositor for the cursor, its
 monitor and the bar's edge while the cursor is still on the icon, and the
 drawer springs open from there (`bar_anchor::place`). The panel is
-`drawer.width` logical pixels wide; long text wraps or ellipsizes and never
-widens it.
+`drawer.width` logical pixels wide; long text wraps, scrolls or ellipsizes
+and never widens it. A request's command and reason scroll when they are
+long, so its buttons are always in reach.
+
+What it shows and offers is decided in `view.rs`, without any drawing: the
+profile the lamp is about (under the name), the cards in order of trouble
+(with several profiles the ones that are off are a line each), each card's
+headline (what it is and for how long) and buttons, and what the keys do.
+One button in the whole panel is the primary one, and it is what Enter does.
+A button whose action is under way is off and says so. After a rebuild the
+focus goes back to the same button, or nowhere.
+
+When the daemon's stream ends, or no snapshot comes for 20 seconds, the chip
+says `offline`, a notice says when this is from, the clocks stop and the
+buttons are off until it is back.
 
 The drawer redraws its clocks (durations, "checked 40s ago") every second
 while open and rebuilds a tab only when what it shows changed, so hover and
 focus survive. While open it reads `/sys/class/net/<device>/statistics`
 once a second for the traffic graph (the last 60 seconds, in filled and out
-as a line). It opens on Doctor when the lamp is `broken`, else on Now.
+as a line). It opens on the tab it was asked for, else on Doctor when the lamp is
+`broken`, else on Now.
 
 ## Theme
 
 With `theme.from = "waybar"` the drawer reads waybar's `style.css` like
 Tannoy does: the font, the bar's colors, the first module border, the first
-`:hover` background and every `@define-color`. `accent` or `frost` becomes
-the accent; `green`, `yellow`, `orange` and `red` become the ok, waiting,
-stale and failed colors. Layers, lowest first: the built-in `style.css`,
+`:hover` background and every `@define-color`. The background and the text
+are taken as a pair that can be read, or not at all. `accent` or `frost`
+(else `blue`, `mauve` or `peach`) becomes the accent; `green`, `yellow`,
+`orange` and `red` become the ok, waiting, stale and failed colors. Every
+color that is text is moved toward black or white until it has 4.8:1 against
+the tiles, light bars included, and the text on a filled button is whichever
+of the two reads better. Layers, lowest first: the built-in `style.css`,
 the bar-derived tokens, `~/.config/tablet/style.css`.
 
 ## Protocol
@@ -414,6 +435,7 @@ request. Shapes follow Roundhouse's, Switchyard's and Tannoy's.
 {"cmd":"check","profile":null}
 {"cmd":"ack","profile":"work"}
 {"cmd":"open_sign_in","profile":null}
+{"cmd":"sign_in_by_hand"}
 {"cmd":"ask","profile":"work","reason":"...","command":"./mvnw verify","cwd":"/home/me/x","requester":"claude","timeout":300}
 {"cmd":"answer","id":3,"connect":true}
 {"cmd":"doctor"}
@@ -472,7 +494,7 @@ running) and `config_error`. Times are Unix seconds.
 | `openvpn3.opener` | `"xdg-open"` | Opens a sign-in page again |
 | `doctor.binaries` | openvpn3's | Files or directories checked for missing libraries; empty turns the check off |
 | `doctor.repair` | `""` | What Repair runs |
-| `doctor.terminal` | `""` | Runs `repair` visibly, the command as its last argument |
+| `doctor.terminal` | `""` | Runs `repair` and a sign-in by hand visibly, the command as its last argument |
 | `drawer.width` | `400` | Panel width in logical pixels |
 | `drawer.max_height` | `0.85` | Largest height as a fraction of the monitor |
 | `drawer.gap` | `8` | Gap between the bar and the panel |
@@ -497,7 +519,11 @@ renames on save does.
 |---|---|
 | <kbd>Enter</kbd> | The panel's primary action, when there is one |
 | <kbd>n</kbd> | Not now, for the waiting request |
-| <kbd>r</kbd> | Reconnect the default profile |
+| <kbd>r</kbd> | Reconnect the profile the lamp is about; one that is up or on its way takes a second press |
 | <kbd>k</kbd> | Check now |
+| <kbd>Tab</kbd> | Move among the buttons; Enter is then the focused one's |
 | <kbd>1</kbd> to <kbd>4</kbd> | Now, Checks, Doctor, History |
 | <kbd>Esc</kbd> | Close |
+
+Nothing is focused when the drawer opens. Keys with Ctrl, Alt or Super are
+left alone, and the footer lists the ones that do something right now.

@@ -4,19 +4,24 @@
    everything that uses it. */
 
 @define-color tb_panel rgba(30, 32, 36, 0.97);
-@define-color tb_well #15171a;
 @define-color tb_border #41464e;
 @define-color tb_fg #c5c8c6;
-@define-color tb_dim #7c838e;
+@define-color tb_dim #9aa0aa;
 @define-color tb_tile rgba(255, 255, 255, 0.035);
 @define-color tb_tile_border rgba(255, 255, 255, 0.07);
 @define-color tb_tile_hover #33373d;
 @define-color tb_accent #88c0d0;
 @define-color tb_ok #a3be8c;
 @define-color tb_warn #ebcb8b;
-@define-color tb_stale #d08770;
-@define-color tb_bad #bf616a;
-@define-color tb_idle #555b64;
+@define-color tb_stale #d9957f;
+@define-color tb_bad #d98a92;
+@define-color tb_idle #7c838e;
+/* Text on a fill of each of those. */
+@define-color tb_on_accent #15171a;
+@define-color tb_on_ok #15171a;
+@define-color tb_on_warn #15171a;
+@define-color tb_on_stale #15171a;
+@define-color tb_on_bad #15171a;
 
 window.tablet {
   background: transparent;
@@ -40,13 +45,15 @@ window.tablet * { font-family: inherit; }
 
 /* ---- the state colors, by class ---- */
 .held { color: @tb_accent; }
-.off { color: @tb_idle; }
+.off { color: @tb_dim; }
+.plain { color: @tb_fg; }
 .wait { color: @tb_warn; }
 .stale { color: @tb_stale; }
 .bad { color: @tb_bad; }
 
 /* ---- header ---- */
 .lamp { font-size: 14px; }
+.lamp.off { color: @tb_idle; }
 .brand { font-weight: bold; letter-spacing: 2px; font-size: 12px; }
 .sub { color: @tb_dim; font-size: 11px; }
 .chip {
@@ -77,9 +84,9 @@ window.tablet * { font-family: inherit; }
   font-size: 11.5px;
 }
 .tabs button:hover { background: @tb_tile_hover; color: @tb_fg; }
-.tabs button.on { background: alpha(@tb_accent, 0.75); color: @tb_well; font-weight: bold; }
+.tabs button.on { background: @tb_accent; color: @tb_on_accent; font-weight: bold; }
 .tabs button.alert { color: @tb_bad; }
-.tabs button.on.alert { background: alpha(@tb_bad, 0.85); color: @tb_well; }
+.tabs button.on.alert { background: @tb_bad; color: @tb_on_bad; }
 
 /* ---- cards ---- */
 .card {
@@ -95,19 +102,22 @@ window.tablet * { font-family: inherit; }
 .card.held, .card.off, .card.plain { color: @tb_fg; }
 .t-label {
   color: @tb_dim;
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: bold;
   letter-spacing: 1px;
 }
+.card > .heading:not(:first-child) { margin-top: 8px; }
 .t-label.phase.held { color: @tb_accent; }
 .t-label.phase.wait { color: @tb_warn; }
 .t-label.phase.stale { color: @tb_stale; }
 .t-label.phase.bad { color: @tb_bad; }
 .t-label.phase.off { color: @tb_dim; }
-.big { font-size: 24px; font-weight: bold; font-feature-settings: "tnum"; }
+.big { font-size: 20px; font-weight: bold; font-feature-settings: "tnum"; }
 .big.off { color: @tb_dim; }
 .title { font-weight: bold; font-size: 14px; }
 .reason { font-size: 12px; }
+.reason.wait { color: @tb_warn; }
+.peak { font-size: 10px; }
 .mark { font-weight: bold; min-width: 12px; }
 .mark.ok { color: @tb_ok; }
 .mark.bad { color: @tb_bad; }
@@ -128,15 +138,33 @@ window.tablet * { font-family: inherit; }
   font-size: 12px;
 }
 .buttons button:hover { background: @tb_tile_hover; }
+.buttons button:active { background: alpha(@tb_accent, 0.25); }
+.buttons button:disabled { opacity: 0.55; }
 .buttons button.primary {
   background: @tb_accent;
   border-color: @tb_accent;
-  color: @tb_well;
+  color: @tb_on_accent;
   font-weight: bold;
 }
 .card.bad .buttons button.primary,
-.card.stale .buttons button.primary { background: @tb_warn; border-color: @tb_warn; }
-.card.ask .buttons button.primary { background: @tb_warn; border-color: @tb_warn; }
-.buttons button.primary:hover { background: shade(@tb_accent, 1.08); }
+.card.stale .buttons button.primary,
+.card.ask .buttons button.primary {
+  background: @tb_warn;
+  border-color: @tb_warn;
+  color: @tb_on_warn;
+}
+.buttons button.primary:hover,
+.card.bad .buttons button.primary:hover,
+.card.stale .buttons button.primary:hover,
+.card.ask .buttons button.primary:hover { filter: brightness(1.08); }
+.buttons button.primary:active,
+.card.bad .buttons button.primary:active,
+.card.stale .buttons button.primary:active,
+.card.ask .buttons button.primary:active { filter: brightness(0.9); }
+.tabs button:focus-visible,
+.buttons button:focus-visible {
+  outline: 2px solid @tb_accent;
+  outline-offset: 1px;
+}
 
 .foot { color: @tb_dim; font-size: 10.5px; }
