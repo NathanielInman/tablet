@@ -64,6 +64,48 @@ pub fn config_path() -> Option<PathBuf> {
         .find(|p| p.exists())
 }
 
+/// The bar's config and the files it includes, without their comments.
+pub fn config_text(path: &std::path::Path) -> String {
+    let mut out = String::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut todo = vec![path.to_path_buf()];
+    while let Some(p) = todo.pop() {
+        if seen.len() > 32 || !seen.insert(p.clone()) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let text = strip_jsonc(&text);
+        let dir = p.parent().unwrap_or(std::path::Path::new("/"));
+        todo.extend(includes(&text).iter().map(|i| {
+            let i = crate::paths::expand(i);
+            if i.is_absolute() { i } else { dir.join(i) }
+        }));
+        out.push_str(&text);
+        out.push('\n');
+    }
+    out
+}
+
+/// What a config's bars `include`: a file or a list of them.
+fn includes(text: &str) -> Vec<String> {
+    use serde_json::Value;
+    let bars = match serde_json::from_str(text) {
+        Ok(Value::Array(a)) => a,
+        Ok(v) => vec![v],
+        Err(_) => return vec![],
+    };
+    bars.iter()
+        .filter_map(|b| b.get("include"))
+        .flat_map(|i| match i {
+            Value::Array(a) => a.clone(),
+            one => vec![one.clone()],
+        })
+        .filter_map(|i| i.as_str().map(String::from))
+        .collect()
+}
+
 pub fn load_theme() -> Option<BarTheme> {
     std::fs::read_to_string(style_path())
         .ok()
@@ -209,6 +251,11 @@ pub fn parse_style(text: &str) -> BarTheme {
 /// Removes `//` and `/* */` comments and trailing commas, leaving strings
 /// alone, so serde_json can read waybar's JSONC.
 pub fn strip_jsonc(s: &str) -> String {
+    // Comments first: one may stand between a comma and what it trails.
+    strip(&strip(s, true), false)
+}
+
+fn strip(s: &str, comments: bool) -> String {
     let c: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
@@ -231,17 +278,18 @@ pub fn strip_jsonc(s: &str) -> String {
             in_str = true;
             out.push(ch);
             i += 1;
-        } else if ch == '/' && next == Some('/') {
+        } else if comments && ch == '/' && next == Some('/') {
             while i < c.len() && c[i] != '\n' {
                 i += 1;
             }
-        } else if ch == '/' && next == Some('*') {
+        } else if comments && ch == '/' && next == Some('*') {
             i += 2;
             while i < c.len() && !(c[i] == '*' && c.get(i + 1) == Some(&'/')) {
                 i += 1;
             }
             i += 2;
-        } else if ch == ','
+        } else if !comments
+            && ch == ','
             && c[i + 1..]
                 .iter()
                 .find(|x| !x.is_whitespace())
@@ -375,7 +423,8 @@ window#waybar.hidden { opacity: 0.2; }
   "position": "bottom", /* where */
   "height": 24,
   "format": "{icon} // not a comment °C 󰓅",
-  "modules-right": ["cpu", "memory",],
+  "modules-right": ["cpu", "memory", // and no more
+  ],
 }"#;
         let l = parse_config(cfg);
         assert_eq!(l.position.as_deref(), Some("bottom"));
@@ -392,6 +441,30 @@ window#waybar.hidden { opacity: 0.2; }
         assert_eq!(t.foreground.as_deref(), Some("#C5C8C6"));
         assert_eq!(t.colors.get("yellow").map(String::as_str), Some("#EBCB8B"));
         assert_eq!(t.colors.get("frost").map(String::as_str), Some("#88C0D0"));
+    }
+
+    #[test]
+    fn a_config_is_read_with_what_it_includes() {
+        let dir = std::env::temp_dir().join(format!("tablet-waybar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("config.jsonc");
+        std::fs::write(
+            &main,
+            "{ // \"exec\": \"tablet bar --old\"\n\"include\": [\"mods.json\", \"nowhere.json\"],\n\"modules-right\": [\"custom/tablet\"] }",
+        )
+        .unwrap();
+        // It includes the first one again.
+        std::fs::write(
+            dir.join("mods.json"),
+            "{\"include\": \"config.jsonc\", \"custom/tablet\": {\"exec\": \"tablet bar\"}}",
+        )
+        .unwrap();
+        let text = config_text(&main);
+        assert!(text.contains("\"tablet bar\""), "{text}");
+        assert!(!text.contains("--old"), "a comment runs nothing");
+        assert_eq!(text.matches("\"custom/tablet\"").count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
