@@ -13,8 +13,17 @@
 # Turned on per clone with `git config core.hooksPath .githooks`.
 # Needs `rustup target add x86_64-pc-windows-gnu aarch64-apple-darwin` and,
 # for crates with C code, mingw-w64-gcc.
+# What one repo needs on top (cross compilers for C code, such as
+# CC_aarch64_apple_darwin and CFLAGS_aarch64_apple_darwin) goes in
+# .githooks/env, which this sources, so the hook itself stays a verbatim copy.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
+if [[ -f .githooks/env ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  . .githooks/env
+  set +a
+fi
 echo "pre-push: rustfmt" >&2
 if ! cargo fmt --all --check; then
   echo "error: code is not formatted; run cargo fmt --all and commit" >&2
