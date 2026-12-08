@@ -610,9 +610,14 @@ renames on save does.
 | <kbd>n</kbd> | Not now, for the waiting request |
 | <kbd>r</kbd> | Reconnect the profile the lamp is about; one that is up or on its way takes a second press |
 | <kbd>k</kbd> | Check now |
-| <kbd>Tab</kbd> | Move among the buttons; Enter is then the focused one's, and nobody's once that is gone |
+| <kbd>Tab</kbd>, <kbd>Shift</kbd>+<kbd>Tab</kbd> | Next and previous tab |
 | <kbd>1</kbd> to <kbd>4</kbd> | Now, Checks, Doctor, History |
+| Arrows | Move among the buttons; Enter is then the focused one's, and nobody's once that is gone |
 | <kbd>Esc</kbd> | Close |
 
-Nothing is focused when the drawer opens. Keys with Ctrl, Alt or Super are
-left alone, and the footer lists the ones that do something right now.
+These follow the keyboard every drawer of the suite shares (bar-anchor's
+`keys`): Esc steps back, then closes; Tab and the digits switch tabs and
+never move the focus; letters never act with Ctrl, Alt or Super held, and a
+held letter acts once. Nothing is focused when the drawer opens. Every
+button can be clicked, and reached with the arrows. The footer lists the
+keys that do something right now.

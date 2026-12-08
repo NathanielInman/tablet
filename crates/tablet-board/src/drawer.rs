@@ -5,6 +5,8 @@
 
 use bar_anchor::Anchor;
 use bar_anchor::drawer::{self, Close, Drawer, Opening, Options, Presence, ToggleAction};
+use bar_anchor::keys::{self, Nav, NavKeys, Press};
+use bar_anchor::widgets::{self, Again, Footer, Header, Notice, Status, Tabs, Tone, clear};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use std::cell::{Cell, RefCell};
@@ -44,8 +46,6 @@ const ERROR_FOR: Duration = Duration::from_secs(15);
 /// The daemon sends a snapshot every few seconds whatever happens; this long
 /// without one, it hangs.
 const QUIET_FOR: f64 = 20.0;
-/// How long a second press has to follow the first.
-const AGAIN_FOR: f64 = 4.0;
 /// How long a button (or what Enter does) has to have been there before a
 /// press counts as meant for it.
 const SETTLES: Duration = Duration::from_millis(400);
@@ -89,23 +89,15 @@ impl Tab {
 /// small capitals, which are short and whose letter spacing GTK leaves out
 /// when it measures an ellipsized line.
 fn label(text: &str, classes: &[&str]) -> gtk::Label {
-    let l = gtk::Label::new(Some(text));
-    l.set_xalign(0.0);
+    let l = widgets::label(text, classes);
     if !classes.contains(&"t-label") {
         l.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    }
-    for c in classes {
-        l.add_css_class(c);
     }
     l
 }
 
 fn wrapped(text: &str, classes: &[&str]) -> gtk::Label {
-    let l = label(text, classes);
-    l.set_ellipsize(gtk::pango::EllipsizeMode::None);
-    l.set_wrap(true);
-    l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-    l
+    widgets::wrapped(text, classes, None)
 }
 
 /// Wrapped text that scrolls when there is too much of it.
@@ -133,12 +125,6 @@ fn named(root: &impl IsA<gtk::Widget>, name: &str) -> Option<gtk::Widget> {
         child = c.next_sibling();
     }
     None
-}
-
-fn clear(b: &gtk::Box) {
-    while let Some(c) = b.first_child() {
-        b.remove(&c);
-    }
 }
 
 fn card(classes: &[&str]) -> gtk::Box {
@@ -235,21 +221,16 @@ fn phase_class(p: Phase) -> &'static str {
     }
 }
 
-fn lamp_class(lamp: &str) -> &'static str {
+/// The header's state for the lamp's: its color, and whether it is plain
+/// (up, and not proven yet).
+fn lamp_status(lamp: &str) -> (Status, bool) {
     match lamp {
-        "held" => "frost",
-        "unchecked" => "plain",
-        "degraded" | "connecting" | "signin" | "asking" => "caution",
-        "stale" | "failed" | "dropped" | "broken" => "stop",
-        _ => "idle",
+        "held" => (Status::Frost, false),
+        "unchecked" => (Status::Idle, true),
+        "degraded" | "connecting" | "signin" | "asking" => (Status::Caution, false),
+        "stale" | "failed" | "dropped" | "broken" => (Status::Stop, false),
+        _ => (Status::Idle, false),
     }
-}
-
-fn set_state(w: &impl IsA<gtk::Widget>, class: &str) {
-    for c in ["frost", "plain", "idle", "caution", "stop"] {
-        w.remove_css_class(c);
-    }
-    w.add_css_class(class);
 }
 
 /// Sends a command the user gave and reports what it did, or why it could
@@ -344,11 +325,9 @@ pub struct Board {
     /// something shown changed.
     built: RefCell<String>,
 
-    lamp: gtk::Label,
-    sub: gtk::Label,
-    chip: gtk::Label,
-    notice: gtk::Label,
-    foot: gtk::Label,
+    header: Header,
+    notice: Notice,
+    footer: Footer,
     /// Since when there is no daemon behind this.
     lost: Cell<Option<f64>>,
     /// When the last snapshot came.
@@ -358,19 +337,16 @@ pub struct Board {
     /// A rebuild took the focused button away: Enter is nobody's until you
     /// move again.
     unfocused: Cell<bool>,
-    /// The profile whose reconnect was pressed once and takes a second press,
-    /// and when.
-    again: RefCell<Option<(String, f64)>>,
-    /// Keys that are down: holding one is one press.
-    down: RefCell<HashSet<gdk::Key>>,
+    /// The profile whose reconnect was pressed once and takes a second press.
+    again: RefCell<Again>,
+    /// When that first press was.
+    first_press: Cell<Option<Instant>>,
     /// Since when each button (and what Enter does) has been there.
     since: RefCell<HashMap<String, Instant>>,
     /// The buttons there are.
     drawn: RefCell<HashSet<String>>,
-    message: RefCell<Option<(String, bool)>>,
-    message_timer: RefCell<Option<glib::SourceId>>,
     ask: gtk::Box,
-    tabs: Vec<(Tab, gtk::Button)>,
+    tabs: Tabs<Tab>,
     content: gtk::Box,
     tickers: RefCell<Vec<Ticker>>,
     graphs: Graphs,
@@ -382,46 +358,13 @@ impl Board {
     pub fn new(app: &gtk::Application, tx: async_channel::Sender<Msg>, shot: bool) -> Rc<Board> {
         let (cfg, _) = Config::load();
 
-        let lamp = label(DOT, &["lamp", "idle"]);
-        lamp.set_valign(gtk::Align::Center);
-        let brand = label("TABLET", &["brand"]);
-        let sub = label("", &["sub"]);
-        sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        let who = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        who.append(&brand);
-        who.append(&sub);
-        who.set_hexpand(true);
-        let chip = label("off", &["chip", "idle"]);
-        chip.set_ellipsize(gtk::pango::EllipsizeMode::None);
-        chip.set_valign(gtk::Align::Center);
-        let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        header.add_css_class("header");
-        header.append(&lamp);
-        header.append(&who);
-        header.append(&chip);
-
-        let notice = wrapped("", &["notice"]);
-        notice.set_visible(false);
+        let header = Header::new("TABLET");
+        let notice = Notice::new();
 
         let ask = gtk::Box::new(gtk::Orientation::Vertical, 8);
         ask.set_visible(false);
 
-        let tabrow = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        tabrow.add_css_class("tabs");
-        tabrow.set_homogeneous(true);
-        tabrow.set_accessible_role(gtk::AccessibleRole::TabList);
-        let tabs: Vec<(Tab, gtk::Button)> = Tab::ALL
-            .iter()
-            .map(|t| {
-                let b = gtk::Button::builder()
-                    .label(t.label())
-                    .accessible_role(gtk::AccessibleRole::Tab)
-                    .build();
-                b.set_focus_on_click(false);
-                tabrow.append(&b);
-                (*t, b)
-            })
-            .collect();
+        let tabs = Tabs::new(&Tab::ALL.map(|t| (t, t.label())), false);
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
         let scroll = gtk::ScrolledWindow::new();
@@ -429,15 +372,15 @@ impl Board {
         scroll.set_propagate_natural_height(true);
         scroll.set_child(Some(&content));
 
-        let foot = wrapped("", &["footer"]);
+        let footer = Footer::new();
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 12);
         panel.add_css_class("panel");
-        panel.append(&header);
-        panel.append(&notice);
+        panel.append(&header.root);
+        panel.append(notice.widget());
         panel.append(&ask);
-        panel.append(&tabrow);
+        panel.append(tabs.widget());
         panel.append(&scroll);
-        panel.append(&foot);
+        panel.append(footer.widget());
         let drawer = Drawer::new(
             app,
             &panel,
@@ -466,21 +409,17 @@ impl Board {
             cfg: RefCell::new(cfg),
             tab: Cell::new(Tab::Now),
             built: RefCell::new(String::new()),
-            lamp,
-            sub,
-            chip,
+            header,
             notice,
-            foot,
+            footer,
             lost: Cell::new(None),
             heard: Cell::new(0.0),
             tabbing: Cell::new(false),
             unfocused: Cell::new(false),
-            again: RefCell::new(None),
-            down: RefCell::new(HashSet::new()),
+            again: RefCell::new(Again::default()),
+            first_press: Cell::new(None),
             since: RefCell::new(HashMap::new()),
             drawn: RefCell::new(HashSet::new()),
-            message: RefCell::new(None),
-            message_timer: RefCell::new(None),
             ask,
             tabs,
             content,
@@ -493,42 +432,19 @@ impl Board {
     }
 
     fn connect(self: &Rc<Self>) {
-        for (tab, b) in &self.tabs {
-            let w = Rc::downgrade(self);
-            let tab = *tab;
-            b.connect_clicked(move |_| {
-                if let Some(d) = w.upgrade() {
-                    d.set_tab(tab);
-                }
-            });
-        }
-        {
-            let keys = gtk::EventControllerKey::new();
-            // Before whatever has the focus: a button GTK focused by itself
-            // must not swallow Enter.
-            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-            let w = Rc::downgrade(self);
-            keys.connect_key_pressed(move |_, key, _, mods| {
-                let Some(d) = w.upgrade() else {
-                    return glib::Propagation::Proceed;
-                };
-                d.key(key, mods)
-            });
-            let w = Rc::downgrade(self);
-            keys.connect_key_released(move |_, key, _, _| {
-                if let Some(d) = w.upgrade() {
-                    d.down.borrow_mut().remove(&key.to_lower());
-                }
-            });
-            self.drawer.window().add_controller(keys);
-            // A key let go of elsewhere is never heard of here.
-            let w = Rc::downgrade(self);
-            self.drawer.window().connect_is_active_notify(move |_| {
-                if let Some(d) = w.upgrade() {
-                    d.down.borrow_mut().clear();
-                }
-            });
-        }
+        let w = Rc::downgrade(self);
+        self.tabs.connect_selected(move |tab| {
+            if let Some(d) = w.upgrade() {
+                d.set_tab(tab);
+            }
+        });
+        // The shared keyboard: chords and a held letter's repeats never
+        // reach the board.
+        let w = Rc::downgrade(self);
+        keys::attach(self.drawer.window(), move |p| match w.upgrade() {
+            Some(d) => d.key(p),
+            None => glib::Propagation::Proceed,
+        });
         // The clocks, the traffic and the graphs move only while it is open.
         let w = Rc::downgrade(self);
         self.drawer.every(Duration::from_secs(1), move || {
@@ -542,8 +458,7 @@ impl Board {
             if let Some(d) = w.upgrade() {
                 d.tabbing.set(false);
                 d.unfocused.set(false);
-                d.again.borrow_mut().take();
-                d.down.borrow_mut().clear();
+                d.again.borrow_mut().reset();
                 d.since.borrow_mut().clear();
             }
         });
@@ -608,8 +523,8 @@ impl Board {
                     self.render();
                 }
             }
-            Msg::Error(e) => self.flash(e, true),
-            Msg::Said(m) => self.flash(m, false),
+            Msg::Error(e) => self.flash(&e, true),
+            Msg::Said(m) => self.flash(&m, false),
         }
     }
 
@@ -631,22 +546,16 @@ impl Board {
             .shoot(out.into(), Duration::from_millis(1200), app);
     }
 
-    fn flash(self: &Rc<Self>, text: String, error: bool) {
-        self.again.borrow_mut().take();
-        *self.message.borrow_mut() = Some((text, error));
-        if let Some(id) = self.message_timer.borrow_mut().take() {
-            id.remove();
-        }
-        let w = Rc::downgrade(self);
-        let lasts = if error { ERROR_FOR } else { NOTICE_FOR };
-        let id = glib::timeout_add_local_once(lasts, move || {
-            let Some(d) = w.upgrade() else { return };
-            d.message_timer.borrow_mut().take();
-            d.message.borrow_mut().take();
-            d.render_notice();
-        });
-        *self.message_timer.borrow_mut() = Some(id);
-        self.render_notice();
+    /// Says what a command did, or why it could not, in the notice line. A
+    /// first press waiting for its second is forgotten.
+    fn flash(&self, text: &str, error: bool) {
+        self.again.borrow_mut().reset();
+        let (tone, lasts) = if error {
+            (Tone::Error, ERROR_FOR)
+        } else {
+            (Tone::Info, NOTICE_FOR)
+        };
+        self.notice.flash(text, tone, lasts);
     }
 
     /// There is no daemon behind this any more. What is shown stays, as what
@@ -663,7 +572,7 @@ impl Board {
         }
     }
 
-    /// The notice line: no daemon, else a command's message while it lasts,
+    /// The notice line: a command's message while it lasts, else no daemon,
     /// else a broken config or openvpn3.
     fn render_notice(&self) {
         let (config, broken) = self
@@ -678,66 +587,68 @@ impl Board {
                 )
             })
             .unwrap_or_default();
-        let message = self.message.borrow().clone();
-        let (text, error) = match (self.lost.get(), message, config, broken) {
-            (_, Some((m, err)), _, _) => (m, err),
-            (Some(at), None, _, _) => (
-                format!(
-                    "The Tablet daemon is not answering. This is from {}.",
-                    when(at, tablet_core::now())
-                ),
-                true,
-            ),
-            (None, None, Some(e), _) => (
-                format!("Config problem, using the last one that worked: {e}"),
-                true,
-            ),
-            (None, None, None, Some(b)) => (
-                format!("This tunnel goes on, but a new one would not start: {b}"),
-                true,
-            ),
-            (None, None, None, None) => (String::new(), false),
+        let offline = self.lost.get().map(|at| {
+            format!(
+                "The Tablet daemon is not answering. This is from {}.",
+                when(at, tablet_core::now())
+            )
+        });
+        self.notice.set_offline(offline.as_deref());
+        let standing = match (config, broken) {
+            (Some(e), _) => Some(format!(
+                "Config problem, using the last one that worked: {e}"
+            )),
+            (None, Some(b)) => Some(format!(
+                "This tunnel goes on, but a new one would not start: {b}"
+            )),
+            (None, None) => None,
         };
-        self.notice.set_visible(!text.is_empty());
-        self.notice.remove_css_class("error");
-        if error {
-            self.notice.add_css_class("error");
-        }
-        self.notice.set_label(&text);
+        self.notice
+            .set_standing(standing.as_deref().map(|t| (t, Tone::Error)));
     }
 
-    fn key(self: &Rc<Self>, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
-        use gdk::ModifierType as M;
-        match key {
-            gdk::Key::Tab
-            | gdk::Key::ISO_Left_Tab
-            | gdk::Key::Up
-            | gdk::Key::Down
-            | gdk::Key::Left
-            | gdk::Key::Right => {
-                self.tabbing.set(true);
-                self.unfocused.set(false);
-                return glib::Propagation::Proceed;
+    /// A key, after bar-anchor's keyboard took out chords and a held
+    /// letter's repeats. Esc closes, Tab, Shift+Tab and 1-4 switch tabs,
+    /// the arrows move among the buttons (Enter is then the focused one's),
+    /// and the letters are Tablet's own.
+    fn key(self: &Rc<Self>, p: Press) -> glib::Propagation {
+        let nav = p.nav(NavKeys {
+            tabs: self.tabs.count(),
+            ..NavKeys::default()
+        });
+        if let Some(nav) = nav {
+            let to = match nav {
+                Nav::Close | Nav::Back => {
+                    self.drawer.close(Close::Escape);
+                    None
+                }
+                Nav::Tab(i) => self.tabs.nth(i),
+                Nav::NextTab => self.tabs.step(1),
+                Nav::PrevTab => self.tabs.step(-1),
+                Nav::Filter => None,
+            };
+            if let Some(t) = to {
+                self.set_tab(t);
             }
-            gdk::Key::Escape => {
-                self.drawer.close(Close::Escape);
-                return glib::Propagation::Stop;
-            }
-            _ => {}
-        }
-        // Held down it repeats, and acts once.
-        if !self.down.borrow_mut().insert(key.to_lower()) {
             return glib::Propagation::Stop;
         }
-        // Ctrl+R is not r.
-        if mods.intersects(M::CONTROL_MASK | M::ALT_MASK | M::SUPER_MASK | M::META_MASK) {
+        if matches!(
+            p.key,
+            gdk::Key::Up | gdk::Key::Down | gdk::Key::Left | gdk::Key::Right
+        ) {
+            self.tabbing.set(true);
+            self.unfocused.set(false);
             return glib::Propagation::Proceed;
+        }
+        // Held down it repeats, and acts once.
+        if !p.fresh {
+            return glib::Propagation::Stop;
         }
         let Some(s) = self.snap.borrow().clone() else {
             return glib::Propagation::Proceed;
         };
         let live = self.lost.get().is_none();
-        match key {
+        match p.key {
             gdk::Key::Return | gdk::Key::KP_Enter => {
                 let on_button = self.tabbing.get()
                     && gtk::prelude::GtkWindowExt::focus(self.drawer.window())
@@ -765,10 +676,6 @@ impl Board {
             }
             gdk::Key::r if live => self.reconnect_key(&s),
             gdk::Key::k if live => self.check(None),
-            gdk::Key::_1 => self.set_tab(Tab::Now),
-            gdk::Key::_2 => self.set_tab(Tab::Checks),
-            gdk::Key::_3 => self.set_tab(Tab::Doctor),
-            gdk::Key::_4 => self.set_tab(Tab::History),
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
@@ -791,22 +698,27 @@ impl Board {
     /// Whether reconnecting a tunnel that works was asked for twice. Asks for
     /// the second time when not.
     fn pressed_again(self: &Rc<Self>, name: &str, how: &str) -> bool {
-        let now = tablet_core::now();
-        let again = self.again.borrow_mut().take();
-        if again.is_some_and(|(n, at)| n == name && now - at <= AGAIN_FOR) {
+        let now = Instant::now();
+        if self.again.borrow_mut().press(name, now) {
             return true;
         }
-        self.flash(format!("{how} to reconnect {name}"), false);
-        *self.again.borrow_mut() = Some((name.to_string(), now));
+        self.first_press.set(Some(now));
+        self.notice.flash(
+            &format!("{how} to reconnect {name}"),
+            Tone::Info,
+            NOTICE_FOR,
+        );
         false
     }
 
     /// The press before this one was so short ago that they are one.
     fn just_pressed(&self, name: &str) -> bool {
-        self.again
-            .borrow()
-            .as_ref()
-            .is_some_and(|(n, at)| n == name && tablet_core::now() - at < SETTLES.as_secs_f64())
+        let now = Instant::now();
+        self.again.borrow().armed(now) == Some(name)
+            && self
+                .first_press
+                .get()
+                .is_some_and(|at| now.saturating_duration_since(at) < SETTLES)
     }
 
     /// Notes what is on offer now. What was not a moment ago is not meant by
@@ -827,7 +739,7 @@ impl Board {
     }
 
     fn check(self: &Rc<Self>, profile: Option<String>) {
-        self.flash("checking\u{2026}".into(), false);
+        self.flash("checking\u{2026}", false);
         // The reply is the snapshot, which arrives on its own; only an
         // error needs saying.
         let tx = self.tx.clone();
@@ -844,6 +756,7 @@ impl Board {
     }
 
     fn set_tab(self: &Rc<Self>, tab: Tab) {
+        self.tabs.select(tab);
         if self.tab.replace(tab) != tab {
             self.built.borrow_mut().clear();
             self.render();
@@ -936,22 +849,8 @@ impl Board {
         if let Some(n) = &primary {
             self.offer(n);
         }
-        for (tab, b) in &self.tabs {
-            let on = *tab == self.tab.get();
-            if on {
-                b.add_css_class("active");
-            } else {
-                b.remove_css_class("active");
-            }
-            b.update_state(&[gtk::accessible::State::Selected(Some(on))]);
-            if *tab == Tab::Doctor {
-                if s.doctor.broken() {
-                    b.add_css_class("alert");
-                } else {
-                    b.remove_css_class("alert");
-                }
-            }
-        }
+        self.tabs.select(self.tab.get());
+        self.tabs.set_badge(Tab::Doctor, None, s.doctor.broken());
         // Rebuild only when something shown changed: rebuilding resets
         // hover and focus.
         let sig = signature(&s, self.tab.get());
@@ -991,15 +890,18 @@ impl Board {
     }
 
     fn render_header(&self, s: &Snapshot) {
-        let (class, chip) = match self.lost.get() {
-            Some(_) => ("idle", "offline".to_string()),
-            None => (lamp_class(&s.lamp), view::chip(s)),
+        let ((status, plain), chip) = match self.lost.get() {
+            Some(_) => ((Status::Idle, false), "offline".to_string()),
+            None => (lamp_status(&s.lamp), view::chip(s)),
         };
-        set_state(&self.lamp, class);
-        set_state(&self.chip, class);
-        self.chip.set_label(&chip);
-        self.lamp
-            .update_property(&[gtk::accessible::Property::Label(&chip)]);
+        self.header.set_tone(status, &chip);
+        for w in [&self.header.lamp, &self.header.chip] {
+            if plain {
+                w.add_css_class("plain");
+            } else {
+                w.remove_css_class("plain");
+            }
+        }
         let mut sub = view::subtitle(s);
         if self.cfg.borrow().drawer.addresses
             && let Some(server) = view::subject(s)
@@ -1009,11 +911,14 @@ impl Board {
         {
             sub.push_str(&format!(" \u{b7} {server}"));
         }
-        self.sub.set_label(&sub);
-        self.foot.set_label(&match self.lost.get() {
-            Some(_) => "1-4 tabs \u{b7} Esc close".into(),
-            None => view::footer(s),
-        });
+        self.header.set_sub(&sub);
+        // As a sentence that wraps: with a request waiting, the keys are
+        // more than one line of the panel, and hints would cut each one.
+        let hints = match self.lost.get() {
+            Some(_) => vec![("1-4", "tabs"), ("Esc", "close")],
+            None => view::hints(s),
+        };
+        self.footer.set_text(&keys::hints(&hints));
     }
 
     fn render_ask(self: &Rc<Self>, s: &Snapshot) {
@@ -1139,7 +1044,7 @@ impl Board {
                 Act::Check(p) => d.check(Some(p.clone())),
                 Act::Copy(text) => {
                     w.clipboard().set_text(text);
-                    d.flash(format!("Copied: {text}"), false);
+                    d.flash(&format!("Copied: {text}"), false);
                 }
             }
         });

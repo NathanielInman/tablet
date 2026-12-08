@@ -219,25 +219,25 @@ pub fn chip(s: &Snapshot) -> String {
     }
 }
 
-/// What the keys do right now.
-pub fn footer(s: &Snapshot) -> String {
+/// What the keys do right now, as (key, what it does) for the footer.
+pub fn hints(s: &Snapshot) -> Vec<(&'static str, &'static str)> {
     let mut keys = vec![];
     if let Some(a) = primary(s) {
-        keys.push(format!("Enter {}", a.short));
+        keys.push(("Enter", a.short));
     }
     if s.asks.iter().any(|a| !a.accepted) {
-        keys.push("n not now".into());
+        keys.push(("n", "not now"));
     }
     let enter_does = primary(s).is_some_and(|a| a.short == "reconnect");
     if reconnect_key(s).is_some() && !enter_does {
-        keys.push("r reconnect".into());
+        keys.push(("r", "reconnect"));
     }
     if s.profiles.iter().any(|p| p.phase.up()) {
-        keys.push("k check".into());
+        keys.push(("k", "check"));
     }
-    keys.push("1-4 tabs".into());
-    keys.push("Esc close".into());
-    keys.join(" \u{b7} ")
+    keys.push(("1-4", "tabs"));
+    keys.push(("Esc", "close"));
+    keys
 }
 
 /// What `r` reconnects, and whether to ask first: it would end a tunnel
@@ -480,6 +480,15 @@ mod tests {
         assert_eq!(headline(&p, 7380.0).as_deref(), Some("dropped 3m ago"));
         p.phase = Phase::Off;
         assert_eq!(headline(&p, 7380.0), None);
+    }
+
+    /// The footer's line, as bar-anchor's footer shows it.
+    fn footer(s: &Snapshot) -> String {
+        hints(s)
+            .iter()
+            .map(|(k, w)| format!("{k} {w}"))
+            .collect::<Vec<_>>()
+            .join(" \u{b7} ")
     }
 
     #[test]
