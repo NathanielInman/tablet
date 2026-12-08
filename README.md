@@ -77,7 +77,10 @@ That script is what Tablet replaces.
   Nothing connects until you click.
 - **It opens from the icon you clicked.** The drawer springs out of the bar
   on whichever monitor you clicked, with the same anchoring code as the other
-  lamps, and takes its font and colors from your waybar `style.css`.
+  lamps, and looks and behaves like every other drawer of the suite (their
+  shared look is bar-anchor's). Restyle every drawer at once in
+  `~/.config/bar-anchor/style.css`, or Tablet's alone in
+  `~/.config/tablet/style.css`; `theme.font` sets its font.
 
 ## What's in the drawer
 

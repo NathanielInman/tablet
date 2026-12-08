@@ -61,6 +61,7 @@ flowchart LR
 |---|---|---|
 | Config | `~/.config/tablet/config.toml` | `TABLET_CONFIG_DIR` |
 | User stylesheet | `~/.config/tablet/style.css` | `TABLET_CONFIG_DIR` |
+| Every drawer's stylesheet | `~/.config/bar-anchor/style.css` | `XDG_CONFIG_HOME` |
 | History | `$XDG_STATE_HOME/tablet/history.jsonl` (0600, trimmed to 500 lines at start) | `TABLET_STATE_DIR` |
 | Red profiles | `$XDG_STATE_HOME/tablet/red.json` | `TABLET_STATE_DIR` |
 | Logs | `$XDG_STATE_HOME/tablet/daemon.log`, `board.log` (over 1 MB, moved to `.1` when next opened) | `TABLET_STATE_DIR` |
@@ -468,18 +469,20 @@ closes it and is spent. Before it quits, the drawer takes its binds out of
 Hyprland. Two drawers never run at once: one that finds another listening
 (a daemon that crashed was started over before its drawer came back) exits.
 
-## Theme
+## Look
 
-With `theme.from = "waybar"` the drawer reads waybar's `style.css` like
-Tannoy does: the font, the bar's colors, the first module border, the first
-`:hover` background and every `@define-color`. The background and the text
-are taken as a pair that can be read, or not at all. `accent` or `frost`
-(else `blue`, `mauve` or `peach`) becomes the accent; `green`, `yellow`,
-`orange` and `red` become the ok, waiting, stale and failed colors. Every
-color that is text is moved toward black or white until it has 4.8:1 against
-the tiles, light bars included, and the text on a filled button is whichever
-of the two reads better. Layers, lowest first: the built-in `style.css`,
-the bar-derived tokens, `~/.config/tablet/style.css`.
+The drawer looks like every other drawer of the suite: bar-anchor's `look`
+gives the palette as `@ba_` color tokens and styles the panel, header, tabs,
+notice, footer, buttons and scrollbars; the board's `style.css` adds only
+Tablet's own widgets (cards, their headings and marks, the traffic graph) in
+those tokens. It does not follow the bar's colors or font. States map by
+meaning: a held tunnel is frost, as its lamp in the bar; on its way
+(connecting, sign-in, an agent asking) is caution; stale, failed, dropped
+and broken are stop; off is idle; a check that passed is go. Layers, lowest
+first: the tokens and bar-anchor's base stylesheet, Tablet's `style.css`,
+`theme.font`, `~/.config/bar-anchor/style.css` (every drawer), then
+`~/.config/tablet/style.css`. The two override files are read when the
+drawer starts.
 
 ## Protocol
 
@@ -580,9 +583,7 @@ separators or marks that turn text around where it comes in.
 | `drawer.max_height` | `0.85` | Largest height as a fraction of the monitor |
 | `drawer.gap` | `8` | Gap between the bar and the panel |
 | `drawer.addresses` | `false` | Show the server's name, address and port, in the drawer and the CLI |
-| `theme.from` | `"waybar"` | `waybar` or `none` |
-| `theme.accent` | none | Overrides the accent color |
-| `theme.font` | none | Overrides the font family |
+| `theme.font` | none | The drawer's font family |
 
 Unknown keys, duplicate or empty profile names, two profiles with one
 `.ovpn`, more than one default, probes that are not `host:port`, zones that

@@ -189,26 +189,20 @@ impl Default for DrawerConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// `[theme]`. The drawer looks like every other drawer of the suite
+/// (bar-anchor's look) and no longer follows the bar; `from` and `accent`
+/// are still read, so an older config keeps working, and are ignored.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThemeConfig {
-    /// `waybar` reads the bar's style.css for font and colors; `none` uses
-    /// the built-in theme.
-    pub from: String,
-    /// Overrides the accent color.
+    /// Ignored: the drawer followed waybar's colors and font with `waybar`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Ignored: the accent color the bar-following theme took.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub accent: Option<String>,
-    /// Overrides the font family.
+    /// The drawer's font family.
     pub font: Option<String>,
-}
-
-impl Default for ThemeConfig {
-    fn default() -> Self {
-        ThemeConfig {
-            from: "waybar".into(),
-            accent: None,
-            font: None,
-        }
-    }
 }
 
 /// Expands a leading `~/` in a command line.
@@ -403,7 +397,7 @@ mod tests {
         let sample = include_str!("../../../packaging/examples/config.toml");
         let mut c = Config::parse(sample).unwrap();
         c.profiles.clear();
-        // Accent and font have no default; theirs are only shown.
+        // The font has no default; its line is only shown.
         assert_eq!(c, Config::default());
         let keys: Vec<String> = [
             "icon_on",
@@ -425,8 +419,6 @@ mod tests {
             "max_height",
             "gap",
             "addresses",
-            "from",
-            "accent",
             "font",
             "name",
             "ovpn",
@@ -444,6 +436,12 @@ mod tests {
         for k in keys {
             assert!(sample.contains(&k), "the sample has no `{k}`");
         }
+    }
+
+    #[test]
+    fn an_older_theme_still_parses() {
+        let c = Config::parse("[theme]\nfrom = \"waybar\"\naccent = \"#88c0d0\"\n").unwrap();
+        assert_eq!(c.theme.font, None);
     }
 
     #[test]

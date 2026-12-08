@@ -1,170 +1,60 @@
-/* Tablet drawer default theme. With theme.from = "waybar" the bar's own
-   colors and font replace these tokens. Override anything in
-   ~/.config/tablet/style.css; redefining an @define-color token recolors
-   everything that uses it. */
+/* Tablet's own widgets, over the drawers' shared look (bar-anchor's
+   look.css, which styles the window, panel, header, tabs, notice, footer,
+   buttons and scrollbars). Only the @ba_ color tokens are used here.
+   Override anything for every drawer in ~/.config/bar-anchor/style.css, or
+   for Tablet alone in ~/.config/tablet/style.css. */
 
-@define-color tb_panel rgba(30, 32, 36, 0.97);
-@define-color tb_border #41464e;
-@define-color tb_fg #c5c8c6;
-@define-color tb_dim #9aa0aa;
-@define-color tb_tile rgba(255, 255, 255, 0.035);
-@define-color tb_tile_border rgba(255, 255, 255, 0.07);
-@define-color tb_tile_hover #33373d;
-@define-color tb_accent #88c0d0;
-@define-color tb_ok #a3be8c;
-@define-color tb_warn #ebcb8b;
-@define-color tb_stale #d9957f;
-@define-color tb_bad #d98a92;
-@define-color tb_idle #7c838e;
-/* Text on a fill of each of those. */
-@define-color tb_on_accent #15171a;
-@define-color tb_on_ok #15171a;
-@define-color tb_on_warn #15171a;
-@define-color tb_on_stale #15171a;
-@define-color tb_on_bad #15171a;
-
-window.tablet {
-  background: transparent;
-  color: @tb_fg;
-  font-family: monospace;
-  font-size: 13px;
-}
-window.tablet * { font-family: inherit; }
-
-.panel {
-  background: @tb_panel;
-  border: 1px solid @tb_border;
-  border-radius: 16px;
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(0, 0, 0, 0.35);
-  padding: 14px;
-}
-
-.dim { color: @tb_dim; }
 .mono { font-size: 12px; }
 .num { font-feature-settings: "tnum"; }
 
-/* ---- the state colors, by class ---- */
-.held { color: @tb_accent; }
-.off { color: @tb_dim; }
-.plain { color: @tb_fg; }
-.wait { color: @tb_warn; }
-.stale { color: @tb_stale; }
-.bad { color: @tb_bad; }
-
-/* ---- header ---- */
-.lamp { font-size: 14px; }
-.lamp.off { color: @tb_idle; }
-.brand { font-weight: bold; letter-spacing: 2px; font-size: 12px; }
-.sub { color: @tb_dim; font-size: 11px; }
-.chip {
-  font-size: 11px;
-  font-weight: bold;
-  padding: 2px 9px;
-  border-radius: 999px;
-  background: alpha(@tb_idle, 0.2);
-}
-.chip.off { color: @tb_dim; }
-.chip.held { background: alpha(@tb_accent, 0.15); }
-.chip.wait { background: alpha(@tb_warn, 0.15); }
-.chip.stale { background: alpha(@tb_stale, 0.16); }
-.chip.bad { background: alpha(@tb_bad, 0.18); }
-
-.notice { color: @tb_dim; font-size: 11px; }
-.notice.error { color: @tb_bad; }
-
-/* ---- tabs ---- */
-.tabs button {
-  background: transparent;
-  border: none;
-  border-radius: 7px;
-  box-shadow: none;
-  color: @tb_dim;
-  min-height: 0;
-  padding: 4px 0;
-  font-size: 11.5px;
-}
-.tabs button:hover { background: @tb_tile_hover; color: @tb_fg; }
-.tabs button.on { background: @tb_accent; color: @tb_on_accent; font-weight: bold; }
-.tabs button.alert { color: @tb_bad; }
-.tabs button.on.alert { background: @tb_bad; color: @tb_on_bad; }
+/* A tunnel that is up and not proven yet: the lamp and chip in plain text. */
+.header .lamp.plain, .header .chip.plain { color: @ba_fg; }
+.header .chip.plain { background: alpha(@ba_fg, 0.12); }
 
 /* ---- cards ---- */
 .card {
-  background: @tb_tile;
-  border: 1px solid @tb_tile_border;
-  border-radius: 10px;
+  background: @ba_tile;
+  border: 1px solid transparent;
+  border-radius: 11px;
   padding: 10px 11px;
+  color: @ba_fg;
 }
-.card.stale { border-color: alpha(@tb_stale, 0.45); }
-.card.bad { border-color: alpha(@tb_bad, 0.5); background: alpha(@tb_bad, 0.05); }
-.card.wait { border-color: alpha(@tb_warn, 0.35); }
-.card.ask { border-color: alpha(@tb_warn, 0.55); background: alpha(@tb_warn, 0.06); }
-.card.held, .card.off, .card.plain { color: @tb_fg; }
+.card.caution { border-color: alpha(@ba_caution, 0.40); }
+.card.stop { border-color: alpha(@ba_stop, 0.55); background: mix(@ba_tile, @ba_stop, 0.10); }
+.card.ask { border-color: alpha(@ba_caution, 0.55); background: mix(@ba_tile, @ba_caution, 0.06); }
+/* What is off or idle reads dim, not as a lamp. */
+.card .idle { color: @ba_dim; }
+
 .t-label {
-  color: @tb_dim;
+  color: @ba_dim;
   font-size: 10.5px;
   font-weight: bold;
   letter-spacing: 1px;
 }
 .card > .heading:not(:first-child) { margin-top: 8px; }
-.t-label.phase.held { color: @tb_accent; }
-.t-label.phase.wait { color: @tb_warn; }
-.t-label.phase.stale { color: @tb_stale; }
-.t-label.phase.bad { color: @tb_bad; }
-.t-label.phase.off { color: @tb_dim; }
+.t-label.phase.go { color: @ba_go; }
+.t-label.phase.caution { color: @ba_caution; }
+.t-label.phase.stop { color: @ba_stop; }
+.t-label.phase.frost { color: @ba_frost; }
+.t-label.phase.idle { color: @ba_dim; }
 .big { font-size: 20px; font-weight: bold; font-feature-settings: "tnum"; }
-.big.off { color: @tb_dim; }
-.title { font-weight: bold; font-size: 14px; }
 .reason { font-size: 12px; }
-.reason.wait { color: @tb_warn; }
 .peak { font-size: 10px; }
 .mark { font-weight: bold; min-width: 12px; }
-.mark.ok { color: @tb_ok; }
-.mark.bad { color: @tb_bad; }
-.mark.dim { color: @tb_dim; }
 .what { font-weight: bold; }
-.graph { color: @tb_accent; }
-.card.stale .graph { color: @tb_stale; }
+/* The traffic graph draws in its CSS color. */
+.graph { color: @ba_frost; }
+.card.stop .graph { color: @ba_stop; }
 
 /* ---- buttons ---- */
-.buttons button {
-  background: @tb_tile;
-  border: 1px solid @tb_tile_border;
-  border-radius: 8px;
-  box-shadow: none;
-  color: @tb_fg;
-  min-height: 0;
-  padding: 4px 11px;
-  font-size: 12px;
+.actions button:disabled { opacity: 0.55; }
+.card.stop .actions button.primary,
+.card.ask .actions button.primary {
+  background: @ba_caution;
+  border-color: @ba_caution;
+  color: @ba_ink;
 }
-.buttons button:hover { background: @tb_tile_hover; }
-.buttons button:active { background: alpha(@tb_accent, 0.25); }
-.buttons button:disabled { opacity: 0.55; }
-.buttons button.primary {
-  background: @tb_accent;
-  border-color: @tb_accent;
-  color: @tb_on_accent;
-  font-weight: bold;
-}
-.card.bad .buttons button.primary,
-.card.stale .buttons button.primary,
-.card.ask .buttons button.primary {
-  background: @tb_warn;
-  border-color: @tb_warn;
-  color: @tb_on_warn;
-}
-.buttons button.primary:hover,
-.card.bad .buttons button.primary:hover,
-.card.stale .buttons button.primary:hover,
-.card.ask .buttons button.primary:hover { filter: brightness(1.08); }
-.buttons button.primary:active,
-.card.bad .buttons button.primary:active,
-.card.stale .buttons button.primary:active,
-.card.ask .buttons button.primary:active { filter: brightness(0.9); }
-.tabs button:focus-visible,
-.buttons button:focus-visible {
-  outline: 2px solid @tb_accent;
+.actions button:focus-visible {
+  outline: 2px solid @ba_accent;
   outline-offset: 1px;
 }
-
-.foot { color: @tb_dim; font-size: 10.5px; }

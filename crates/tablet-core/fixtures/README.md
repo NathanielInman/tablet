@@ -13,4 +13,3 @@ host name, path and id replaced by a placeholder (`vpn.example.com`,
   counters openvpn3 printed when that session ended.
 - `resolved-link.json`: `GetAll s org.freedesktop.resolve1.Link` on a tunnel
   link with two resolvers and two routing-only domains.
-- `waybar-platform.css`: the style sheet of a floating, transparent waybar.

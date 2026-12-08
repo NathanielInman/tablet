@@ -52,6 +52,4 @@ gap = 8.0
 addresses = false
 
 [theme]
-from = "waybar"   # or "none"
-# accent = "#88c0d0"
-# font = "PragmataPro"
+# font = "PragmataPro"   # the drawer's font family

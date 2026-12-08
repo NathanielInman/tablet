@@ -1,25 +1,9 @@
-//! Reads waybar's own files so the drawer looks like part of the bar: the
-//! font and colors from `style.css`, and the position from `config.jsonc`.
+//! Reads waybar's own config for where the bar is (`config.jsonc`), so the
+//! drawer opens next to it under a compositor that cannot say.
 //!
-//! These are small, forgiving parsers. Waybar accepts more CSS than they
-//! understand; anything they cannot read falls back to the built-in theme.
+//! A small, forgiving parser: what it cannot read is left out.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
-
-/// What the drawer borrows from the bar's stylesheet.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct BarTheme {
-    pub font: Option<String>,
-    pub background: Option<String>,
-    pub foreground: Option<String>,
-    /// The first border color on a module rule.
-    pub border: Option<String>,
-    /// The background of the first `:hover` rule.
-    pub hover: Option<String>,
-    /// Every `@define-color`.
-    pub colors: BTreeMap<String, String>,
-}
 
 /// What the drawer borrows from the bar's config.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -49,10 +33,6 @@ impl BarLayout {
             along: self.along,
         }
     }
-}
-
-pub fn style_path() -> PathBuf {
-    crate::paths::waybar_dir().join("style.css")
 }
 
 /// `config.jsonc`, then `config`, as waybar looks for them.
@@ -106,146 +86,10 @@ fn includes(text: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn load_theme() -> Option<BarTheme> {
-    std::fs::read_to_string(style_path())
-        .ok()
-        .map(|t| parse_style(&t))
-}
-
 pub fn load_layout() -> Option<BarLayout> {
     std::fs::read_to_string(config_path()?)
         .ok()
         .map(|t| parse_config(&t))
-}
-
-fn strip_css_comments(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(i) = rest.find("/*") {
-        out.push_str(&rest[..i]);
-        match rest[i + 2..].find("*/") {
-            Some(j) => rest = &rest[i + 2 + j + 2..],
-            None => return out,
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// The first color token in a CSS value: a hex color, `rgb()`/`rgba()`, or
-/// an `@name` reference resolved against `colors`.
-fn first_color(value: &str, colors: &BTreeMap<String, String>) -> Option<String> {
-    for word in value.split_whitespace() {
-        let w = word.trim_end_matches([';', ',']);
-        if w.starts_with('#') && w.len() >= 4 && w[1..].chars().all(|c| c.is_ascii_hexdigit()) {
-            return Some(w.to_string());
-        }
-        if let Some(name) = w.strip_prefix('@')
-            && let Some(c) = colors.get(name)
-        {
-            return Some(c.clone());
-        }
-    }
-    let lower = value.to_ascii_lowercase();
-    for f in ["rgba(", "rgb("] {
-        if let Some(i) = lower.find(f)
-            && let Some(j) = value[i..].find(')')
-        {
-            return Some(value[i..i + j + 1].to_string());
-        }
-    }
-    None
-}
-
-pub fn parse_style(text: &str) -> BarTheme {
-    let css = strip_css_comments(text);
-    let mut theme = BarTheme::default();
-
-    for line in css.lines() {
-        let l = line.trim();
-        if let Some(rest) = l.strip_prefix("@define-color") {
-            let mut it = rest.trim().splitn(2, char::is_whitespace);
-            if let (Some(name), Some(value)) = (it.next(), it.next()) {
-                theme.colors.insert(
-                    name.to_string(),
-                    value.trim().trim_end_matches(';').trim().to_string(),
-                );
-            }
-        }
-    }
-
-    for block in css.split('}') {
-        let Some((sel, body)) = block.split_once('{') else {
-            continue;
-        };
-        // Statements before the selector (`@define-color x y;`) are not part of it.
-        let sel = sel.rsplit(';').next().unwrap_or(sel);
-        let selectors: Vec<&str> = sel
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.starts_with('@'))
-            .collect();
-        if selectors.is_empty() {
-            continue;
-        }
-        let decls: Vec<(String, String)> = body
-            .split(';')
-            .filter_map(|d| d.split_once(':'))
-            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
-            .collect();
-        let get = |name: &str| {
-            decls
-                .iter()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v.clone())
-        };
-
-        if (selectors.contains(&"*") || selectors.contains(&"window#waybar"))
-            && let Some(f) = get("font-family")
-        {
-            theme.font.get_or_insert(f);
-        }
-        if selectors.contains(&"window#waybar") {
-            if let Some(c) = get("background")
-                .or_else(|| get("background-color"))
-                .and_then(|v| first_color(&v, &theme.colors))
-            {
-                theme.background = Some(c);
-            }
-            if let Some(c) = get("color").and_then(|v| first_color(&v, &theme.colors)) {
-                theme.foreground = Some(c);
-            }
-        }
-        if theme.border.is_none()
-            && selectors
-                .iter()
-                .any(|s| s.starts_with('#') && !s.starts_with("window"))
-        {
-            theme.border = decls
-                .iter()
-                .filter(|(k, _)| {
-                    k.starts_with("border") && !k.contains("radius") && !k.contains("width")
-                })
-                .find_map(|(_, v)| first_color(v, &theme.colors));
-        }
-        if theme.hover.is_none() && selectors.iter().any(|s| s.ends_with(":hover")) {
-            theme.hover = get("background")
-                .or_else(|| get("background-color"))
-                .and_then(|v| first_color(&v, &theme.colors));
-        }
-    }
-
-    // A font list keeps its first family: "PragmataPro Liga", monospace.
-    theme.font = theme.font.and_then(|f| {
-        let first = f
-            .split(',')
-            .next()?
-            .trim()
-            .trim_matches(['"', '\''])
-            .to_string();
-        (!first.is_empty()).then_some(first)
-    });
-    theme
 }
 
 /// Removes `//` and `/* */` comments and trailing commas, leaving strings
@@ -374,47 +218,6 @@ fn runs_our_bar(module: &serde_json::Value) -> bool {
 mod tests {
     use super::*;
 
-    const STYLE: &str = r#"
-/* Nord-themed Waybar */
-@define-color frost #88c0d0;
-* {
-  font-family: "PragmataPro Liga", monospace;
-  font-size: 18px;
-}
-window#waybar {
-  background: #282A2E;
-  color: #C5C8C6;
-}
-window#waybar.hidden { opacity: 0.2; }
-#workspaces,
-#cpu {
-  padding: 0 6px;
-  border-right: 1px solid #4c566a;
-}
-#cpu:hover { background: #373B41; }
-#clock { color: @frost; }
-"#;
-
-    #[test]
-    fn reads_a_nord_bar() {
-        let t = parse_style(STYLE);
-        assert_eq!(t.font.as_deref(), Some("PragmataPro Liga"));
-        assert_eq!(t.background.as_deref(), Some("#282A2E"));
-        assert_eq!(t.foreground.as_deref(), Some("#C5C8C6"));
-        assert_eq!(t.border.as_deref(), Some("#4c566a"));
-        assert_eq!(t.hover.as_deref(), Some("#373B41"));
-        assert_eq!(t.colors.get("frost").map(String::as_str), Some("#88c0d0"));
-    }
-
-    #[test]
-    fn resolves_named_and_rgba_colors() {
-        let t = parse_style(
-            "@define-color bg rgba(10, 20, 30, 0.9);\nwindow#waybar { background-color: @bg; color: rgb(200,200,200); }",
-        );
-        assert_eq!(t.background.as_deref(), Some("rgba(10, 20, 30, 0.9)"));
-        assert_eq!(t.foreground.as_deref(), Some("rgb(200,200,200)"));
-    }
-
     #[test]
     fn jsonc_config() {
         let cfg = r#"{
@@ -431,16 +234,6 @@ window#waybar.hidden { opacity: 0.2; }
         assert_eq!(l.height, Some(24));
         assert_eq!(l.layer.as_deref(), Some("top"));
         assert!(strip_jsonc(cfg).contains("// not a comment °C 󰓅"));
-    }
-
-    #[test]
-    fn transparent_platform_bar() {
-        let t = parse_style(include_str!("../fixtures/waybar-platform.css"));
-        assert_eq!(t.font.as_deref(), Some("PragmataPro Liga"));
-        assert_eq!(t.background.as_deref(), Some("rgba(40, 42, 46, 0)"));
-        assert_eq!(t.foreground.as_deref(), Some("#C5C8C6"));
-        assert_eq!(t.colors.get("yellow").map(String::as_str), Some("#EBCB8B"));
-        assert_eq!(t.colors.get("frost").map(String::as_str), Some("#88C0D0"));
     }
 
     #[test]

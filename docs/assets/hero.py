@@ -34,9 +34,13 @@ BG0, BG1 = "#14171c", "#0d0f12"
 PILL, PILL_LINE, PILL_ON = "#24262a", "#3a404d", "#3c4651"
 BAR_FG, BRIGHT, BAR_DIM = "#c5c8c6", "#d8dee9", "#616e88"
 PANEL, PANEL_LINE, WELL = "#1e2024", "#41464e", "#15171a"
-TILE, TILE_LINE, HOVER = "#25282c", "#2f3237", "#33373d"
-FG, DIM, IDLE = "#c5c8c6", "#9aa0aa", "#7c838e"
+TILE, TILE_LINE, HOVER = "#2a2d32", "#2f3237", "#33373d"
+FG, DIM, IDLE = "#c5c8c6", "#9ea6b2", "#8a919c"
 FROST, GO, AMBER, ORANGE, RED, PURPLE = "#88c0d0", "#a3be8c", "#ebcb8b", "#d08770", "#bf616a", "#b48ead"
+# The drawer's own: bar-anchor's palette (stop, ink on a fill, a name's
+# brighter text) and its tinted cards.
+STOP, INK, NAME = "#ea858e", "#1b1d20", "#eceeed"
+STOP_TILE, ASK_TILE = "#3d363b", "#363737"
 FONT = "JetBrains Mono, DejaVu Sans Mono, Menlo, Consolas, monospace"
 
 # The README's alt text says the same.
@@ -125,12 +129,24 @@ LAMPS = {
     "stale": (ORANGE, "stale", "stale"),
     "dropped": (RED, "dropped", "dropped"),
 }
+# The drawer's lamp and chip for each lamp state, by meaning: held is frost,
+# on its way caution, trouble stop, off idle.
+DRAWER_LAMP = {
+    "off": IDLE,
+    "asking": AMBER,
+    "connecting": AMBER,
+    "signin": AMBER,
+    "unchecked": FG,
+    "held": FROST,
+    "stale": STOP,
+    "dropped": STOP,
+}
 PHASE = {  # a profile's phase: (color, label)
     "off": (IDLE, "off"),
     "connecting": (AMBER, "connecting"),
     "signin": (AMBER, "sign in"),
     "held": (FROST, "held"),
-    "stale": (ORANGE, "stale"),
+    "stale": (STOP, "stale"),
 }
 
 
@@ -145,11 +161,11 @@ PROBES_OK = (Probe("git.corp.example.com:22", True, "31 ms"), Probe("wiki.corp.e
 PROBES_BAD = (Probe("git.corp.example.com:22", False, "timed out"), Probe("wiki.corp.example.com:443", False, "timed out"))
 HISTORY = (
     ("14:32", "work connected", FROST, ""),
-    ("14:31", "work stale", ORANGE, "openvpn3 says connected, but all 2 probes failed twice in a row"),
+    ("14:31", "work stale", STOP, "openvpn3 says connected, but all 2 probes failed twice in a row"),
     ("14:28", "work connected", FROST, ""),
     ("yesterday 18:20", "work disconnected", DIM, ""),
     ("yesterday 11:40", "work reconnecting", AMBER, "lost the server, reconnecting"),
-    ("Nov 4 07:14", "work failed", RED, "the server refused the sign-in (AUTH_FAILED)"),
+    ("Nov 4 07:14", "work failed", STOP, "the server refused the sign-in (AUTH_FAILED)"),
 )
 
 
@@ -171,18 +187,19 @@ STALE_REASON = "openvpn3 says connected, but all 2 probes failed twice in a row"
 STALE_GRAPH = (26, 30, 21, 17, 24, 6, 2, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0)
 
 DRAWER_W = 400  # drawer.width
-P = 15  # the panel's border and padding
+P = 13  # the panel's border and padding
 IW = DRAWER_W - 2 * P
 CP = 11  # a card's padding
 CW_ = IW - 2 * CP  # a card's inner width
 GAP = 12  # between the panel's rows
 LINE = 6  # between a card's rows
-HEADER_H, TABS_H, FOOT_H, BTN_H = 30, 26, 13, 26
+HEADER_H, TABS_H, FOOT_H, BTN_H = 30, 26, 13, 24
+FOOT_PAD = 7, 9  # the footer's padding above and below its line of keys
 REASON_COLS = 46
 
 
-def _card(o, y, h, stroke=TILE_LINE, fill=TILE, fill_op=1.0):
-    o.append(f'<rect x="{P}" y="{y}" width="{IW}" height="{h}" rx="10" fill="{fill}" fill-opacity="{fill_op}" stroke="{stroke}"/>')
+def _card(o, y, h, stroke="none", fill=TILE, stroke_op=1.0):
+    o.append(f'<rect x="{P}" y="{y}" width="{IW}" height="{h}" rx="11" fill="{fill}" stroke="{stroke}" stroke-opacity="{stroke_op}"/>')
 
 
 def _label(x, y, s, fill=DIM, anchor="start"):
@@ -214,13 +231,13 @@ def _footer(b):
 def _buttons(o, spots, x, y, names, primary_color=FROST):
     """A row of buttons; the first one named in `primary` is filled."""
     for name, text, primary in names:
-        w = text_w(text, 12) + 24
+        w = text_w(text, 11.5) + 22
         if primary:
-            o.append(f'<rect x="{x:.1f}" y="{y}" width="{w:.1f}" height="{BTN_H}" rx="8" fill="{primary_color}"/>')
-            o.append(tx(x + w / 2, y + 17.5, text, 12, WELL, 700, "middle"))
+            o.append(f'<rect x="{x:.1f}" y="{y}" width="{w:.1f}" height="{BTN_H}" rx="7" fill="{primary_color}"/>')
+            o.append(tx(x + w / 2, y + 16, text, 11.5, INK, 700, "middle"))
         else:
-            o.append(f'<rect x="{x:.1f}" y="{y + .5}" width="{w:.1f}" height="{BTN_H - 1}" rx="8" fill="{TILE}" stroke="{TILE_LINE}"/>')
-            o.append(tx(x + w / 2, y + 17.5, text, 12, FG, 400, "middle"))
+            o.append(f'<rect x="{x:.1f}" y="{y + .5}" width="{w:.1f}" height="{BTN_H - 1}" rx="7" fill="none" stroke="{PANEL_LINE}"/>')
+            o.append(tx(x + w / 2, y + 16, text, 11.5, FG, 400, "middle"))
         spots[name] = (x, y, w, BTN_H)
         x += w + 6
 
@@ -231,8 +248,7 @@ def _ask_h():
 
 def _ask(o, spots, y):
     h = _ask_h()
-    _card(o, y, h, stroke=AMBER, fill=AMBER, fill_op=0.06)
-    o.append(f'<rect x="{P}" y="{y}" width="{IW}" height="{h}" rx="10" fill="none" stroke="{AMBER}" stroke-opacity=".55"/>')
+    _card(o, y, h, stroke=AMBER, fill=ASK_TILE, stroke_op=0.55)
     x, cy = P + CP, y + CP + 10
     o.append(_label(x, cy, "AGENT ASKING"))
     o.append(_label(P + IW - CP, cy, "4s", anchor="end"))
@@ -252,14 +268,15 @@ def _ask(o, spots, y):
 
 
 def _tabs(o, spots, y, tab, alert=False):
-    w = (IW - 3 * 6) / 4
+    w = (IW - 3 * 2) / 4
     for i, (key, name) in enumerate([("now", "Now"), ("checks", "Checks"), ("doctor", "Doctor"), ("history", "History")]):
-        x = P + i * (w + 6)
+        x = P + i * (w + 2)
         on = key == tab
         if on:
-            o.append(f'<rect x="{x:.1f}" y="{y}" width="{w:.1f}" height="{TABS_H}" rx="7" fill="{FROST}"/>')
-        color = WELL if on else (RED if key == "doctor" and alert else DIM)
-        o.append(tx(x + w / 2, y + 17.5, name, 11.5, color, 700 if on else 400, "middle"))
+            o.append(f'<rect x="{x:.1f}" y="{y}" width="{w:.1f}" height="{TABS_H}" rx="8" fill="{HOVER}"/>')
+        o.append(tx(x + w / 2, y + 17.5, name, 13, FG if on else DIM, 400, "middle"))
+        if key == "doctor" and alert:
+            o.append(tx(x + w / 2 + text_w(name, 13) / 2 + 5, y + 17.5, "!", 13, STOP, 700))
         spots[f"tab:{key}"] = (x, y, w, TABS_H)
 
 
@@ -276,11 +293,9 @@ def _now(o, spots, y, b):
     color, label = PHASE[b.phase]
     h = _now_h(b)
     if b.phase == "stale":
-        _card(o, y, h, stroke=ORANGE)
-        o.append(f'<rect x="{P}" y="{y}" width="{IW}" height="{h}" rx="10" fill="{TILE}" stroke="{ORANGE}" stroke-opacity=".45"/>')
+        _card(o, y, h, stroke=STOP, fill=STOP_TILE, stroke_op=0.55)
     elif b.phase in ("connecting", "signin"):
-        _card(o, y, h)
-        o.append(f'<rect x="{P}" y="{y}" width="{IW}" height="{h}" rx="10" fill="none" stroke="{AMBER}" stroke-opacity=".35"/>')
+        _card(o, y, h, stroke=AMBER, stroke_op=0.40)
     else:
         _card(o, y, h)
     x, cy = P + CP, y + CP + 10
@@ -308,7 +323,7 @@ def _now(o, spots, y, b):
         top = max(pts) * 1.15
         step = CW_ / (len(pts) - 1)
         line = " ".join(f"{x + i * step:.1f},{gy + gh - 1 - v / top * (gh - 3):.1f}" for i, v in enumerate(pts))
-        gc = ORANGE if b.phase == "stale" else FROST
+        gc = STOP if b.phase == "stale" else FROST
         o.append(f'<polygon points="{x:.1f},{gy + gh} {line} {x + CW_:.1f},{gy + gh}" fill="{gc}" fill-opacity=".2"/>')
         o.append(f'<polyline points="{line}" fill="none" stroke="{gc}" stroke-width="1.5"/>')
         cy = gy + gh + LINE + 12
@@ -339,7 +354,7 @@ def _row(o, y, ok, text, right=""):
     if ok is True:
         o.append(g_check(x + 5, y - 4, GO, 0.9))
     elif ok is False:
-        o.append(g_cross(x + 5, y - 4, RED, 0.9))
+        o.append(g_cross(x + 5, y - 4, STOP, 0.9))
     else:
         o.append(g_dot(x + 5, y - 4, DIM))
     o.append(tx(x + 20, y, text, 12, FG))
@@ -413,7 +428,7 @@ def drawer_height(b):
         h += _ask_h() + GAP
     h += TABS_H + GAP
     h += {"now": _now_h(b), "checks": _checks_h(b), "history": _history_h()}[b.tab]
-    return h + GAP + FOOT_H + P
+    return h + GAP + 1 + FOOT_PAD[0] + FOOT_H + FOOT_PAD[1]
 
 
 def draw_drawer(b):
@@ -424,13 +439,14 @@ def draw_drawer(b):
     o, spots = [], {}
     h = drawer_height(b)
     o.append(f'<rect width="{DRAWER_W}" height="{h}" rx="16" fill="{PANEL}" stroke="{PANEL_LINE}" filter="url(#shadow)"/>')
-    color, _, chip = LAMPS[b.lamp]
+    _, _, chip = LAMPS[b.lamp]
+    color = DRAWER_LAMP[b.lamp]
     y = P
     o.append(f'<circle cx="{P + 4}" cy="{y + 15}" r="4.5" fill="{color}"/>')
-    o.append(tx(P + 18, y + 12, "TABLET", 12, FG, 700, spacing=2))
+    o.append(tx(P + 18, y + 12, "TABLET", 12, NAME, 700, spacing=2))
     o.append(tx(P + 18, y + 27, "work", 11, DIM))
     w = text_w(chip, 11) + 18
-    o.append(f'<rect x="{P + IW - w:.1f}" y="{y + 5.5}" width="{w:.1f}" height="19" rx="9.5" fill="{color}" fill-opacity=".15"/>')
+    o.append(f'<rect x="{P + IW - w:.1f}" y="{y + 5.5}" width="{w:.1f}" height="19" rx="9.5" fill="{color}" fill-opacity="{.2 if b.lamp == "off" else .14}"/>')
     o.append(tx(P + IW - w / 2, y + 19, chip, 11, color if b.lamp != "off" else DIM, 700, "middle"))
     y += HEADER_H + GAP
     if b.ask:
@@ -444,7 +460,9 @@ def draw_drawer(b):
     else:
         y += _history(o, y)
     y += GAP
-    o.append(tx(P, y + 10, _footer(b), 10.5, DIM))
+    # The footer: a line across the panel, then the keys.
+    o.append(f'<line x1="1" y1="{y + .5}" x2="{DRAWER_W - 1}" y2="{y + .5}" stroke="{PANEL_LINE}"/>')
+    o.append(tx(P + 4, y + 1 + FOOT_PAD[0] + 10, _footer(b), 10.5, DIM))
     return "".join(o), h, spots
 
 

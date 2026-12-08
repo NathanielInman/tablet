@@ -26,8 +26,8 @@ pub enum Msg {
     Event(Event),
     /// The daemon's stream ended: what is shown is the last there was.
     Lost,
-    /// A watched stylesheet or the config changed.
-    Restyle,
+    /// The config changed.
+    Config,
     /// A command the user gave failed.
     Error(String),
     /// A command said what it did.
@@ -169,8 +169,8 @@ fn heading(left: &str, right: &str) -> gtk::Box {
 fn mark_row(ok: Option<bool>, text: &str, right: &str) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let (glyph, class) = match ok {
-        Some(true) => (OK, "ok"),
-        Some(false) => (BAD, "bad"),
+        Some(true) => (OK, "go"),
+        Some(false) => (BAD, "stop"),
         None => (DOT, "dim"),
     };
     let m = label(glyph, &["mark", class]);
@@ -220,7 +220,7 @@ fn probe_row(p: &tablet_core::checks::Probe, device: &str) -> gtk::Box {
         Some(p.error.clone().unwrap_or_else(|| "no answer".into()))
     };
     if let Some(w) = why {
-        let l = wrapped(&w, &["reason", if around { "wait" } else { "bad" }]);
+        let l = wrapped(&w, &["reason", if around { "caution" } else { "stop" }]);
         l.set_margin_start(20);
         b.append(&l);
     }
@@ -229,27 +229,25 @@ fn probe_row(p: &tablet_core::checks::Probe, device: &str) -> gtk::Box {
 
 fn phase_class(p: Phase) -> &'static str {
     match p {
-        Phase::Held => "held",
-        Phase::Off => "off",
-        Phase::Starting | Phase::Reconnecting | Phase::SignIn => "wait",
-        Phase::Stale => "stale",
-        Phase::Failed | Phase::Dropped => "bad",
+        Phase::Held => "frost",
+        Phase::Off => "idle",
+        Phase::Starting | Phase::Reconnecting | Phase::SignIn => "caution",
+        Phase::Stale | Phase::Failed | Phase::Dropped => "stop",
     }
 }
 
 fn lamp_class(lamp: &str) -> &'static str {
     match lamp {
-        "held" => "held",
+        "held" => "frost",
         "unchecked" => "plain",
-        "degraded" | "connecting" | "signin" | "asking" => "wait",
-        "stale" => "stale",
-        "failed" | "dropped" | "broken" => "bad",
-        _ => "off",
+        "degraded" | "connecting" | "signin" | "asking" => "caution",
+        "stale" | "failed" | "dropped" | "broken" => "stop",
+        _ => "idle",
     }
 }
 
 fn set_state(w: &impl IsA<gtk::Widget>, class: &str) {
-    for c in ["held", "plain", "off", "wait", "stale", "bad"] {
+    for c in ["frost", "plain", "idle", "caution", "stop"] {
         w.remove_css_class(c);
     }
     w.add_css_class(class);
@@ -404,7 +402,6 @@ impl Drawer {
     pub fn new(app: &gtk::Application, tx: async_channel::Sender<Msg>, layer: bool) -> Rc<Drawer> {
         let (cfg, _) = Config::load();
         let window = gtk::ApplicationWindow::new(app);
-        window.add_css_class("tablet");
         window.set_decorated(false);
         window.set_title(Some("Tablet"));
         if layer {
@@ -417,7 +414,7 @@ impl Drawer {
             window.set_exclusive_zone(0);
         }
 
-        let lamp = label(DOT, &["lamp", "off"]);
+        let lamp = label(DOT, &["lamp", "idle"]);
         lamp.set_valign(gtk::Align::Center);
         let brand = label("TABLET", &["brand"]);
         let sub = label("", &["sub"]);
@@ -426,10 +423,11 @@ impl Drawer {
         who.append(&brand);
         who.append(&sub);
         who.set_hexpand(true);
-        let chip = label("off", &["chip", "off"]);
+        let chip = label("off", &["chip", "idle"]);
         chip.set_ellipsize(gtk::pango::EllipsizeMode::None);
         chip.set_valign(gtk::Align::Center);
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        header.add_css_class("header");
         header.append(&lamp);
         header.append(&who);
         header.append(&chip);
@@ -463,7 +461,7 @@ impl Drawer {
         scroll.set_propagate_natural_height(true);
         scroll.set_child(Some(&content));
 
-        let foot = wrapped("", &["foot"]);
+        let foot = wrapped("", &["footer"]);
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 12);
         panel.add_css_class("panel");
         panel.append(&header);
@@ -596,6 +594,10 @@ impl Drawer {
         });
     }
 
+    pub fn window(&self) -> &gtk::ApplicationWindow {
+        &self.window
+    }
+
     pub fn handle(self: &Rc<Self>, msg: Msg) {
         match msg {
             Msg::OtherDrawerOpened => self.hide(),
@@ -620,11 +622,11 @@ impl Drawer {
             }
             Msg::Event(Event::Hide) => self.hide(),
             Msg::Event(Event::Quit) => self.quit(),
-            Msg::Restyle => {
-                crate::linux::apply_styles();
+            Msg::Config => {
                 // A broken config leaves the last one that worked.
                 if let Ok(cfg) = Config::read() {
                     let cfg = cfg.unwrap_or_default();
+                    bar_anchor::look::set_font(cfg.theme.font.as_deref());
                     self.stage.set_geometry(
                         cfg.drawer.width,
                         cfg.drawer.max_height,
@@ -1049,9 +1051,9 @@ impl Drawer {
         for (tab, b) in &self.tabs {
             let on = *tab == self.tab.get();
             if on {
-                b.add_css_class("on");
+                b.add_css_class("active");
             } else {
-                b.remove_css_class("on");
+                b.remove_css_class("active");
             }
             b.update_state(&[gtk::accessible::State::Selected(Some(on))]);
             if *tab == Tab::Doctor {
@@ -1102,7 +1104,7 @@ impl Drawer {
 
     fn render_header(&self, s: &Snapshot) {
         let (class, chip) = match self.lost.get() {
-            Some(_) => ("off", "offline".to_string()),
+            Some(_) => ("idle", "offline".to_string()),
             None => (lamp_class(&s.lamp), view::chip(s)),
         };
         set_state(&self.lamp, class);
@@ -1179,7 +1181,7 @@ impl Drawer {
             ));
         }
         let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        btns.add_css_class("buttons");
+        btns.add_css_class("actions");
         let id = a.id;
         btns.append(&self.button(
             &format!("ask:{id}:yes"),
@@ -1278,7 +1280,7 @@ impl Drawer {
             return None;
         }
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        row.add_css_class("buttons");
+        row.add_css_class("actions");
         for b in &list {
             // By what it does: its label changes while it does it.
             let what = match &b.act {
@@ -1321,7 +1323,7 @@ impl Drawer {
             c.append(&wrapped(&o.config_name, &["mono"]));
             c.append(&wrapped(&o.status.describe(), &["dim"]));
             let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            btns.add_css_class("buttons");
+            btns.add_css_class("actions");
             btns.append(&self.plain_button(
                 &format!("{}:end", o.path),
                 "Disconnect",
@@ -1361,7 +1363,7 @@ impl Drawer {
         };
         let head = heading(&name, "");
         if p.phase == Phase::Off {
-            head.append(&label(p.phase.label(), &["t-label", "phase", "off"]));
+            head.append(&label(p.phase.label(), &["t-label", "phase", "idle"]));
         }
         c.append(&head);
 
@@ -1423,7 +1425,7 @@ impl Drawer {
         if p.phase == Phase::Held {
             let found = p.checks.as_ref().and_then(|ch| p.health.describe(ch));
             let text = match (found, &p.checks, p.health) {
-                (Some(f), _, _) => Some((f, "wait")),
+                (Some(f), _, _) => Some((f, "caution")),
                 (None, None, _) => Some(("not checked yet".into(), "dim")),
                 (None, Some(_), tablet_core::checks::Health::Unchecked) => {
                     Some(("no probes, so nothing proves that it works".into(), "dim"))
@@ -1670,7 +1672,7 @@ impl Drawer {
                                 c.append(&label("Tablet set these itself (apply_dns)", &["dim"]));
                             }
                             if let Some(e) = &ch.dns_error {
-                                c.append(&wrapped(e, &["reason", "bad"]));
+                                c.append(&wrapped(e, &["reason", "stop"]));
                             }
                         }
                         None => c.append(&wrapped(
@@ -1723,7 +1725,7 @@ impl Drawer {
             if matches!(p.phase, Phase::Held | Phase::Stale) {
                 let checking = p.busy.as_deref() == Some("checking");
                 let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-                btns.add_css_class("buttons");
+                btns.add_css_class("actions");
                 btns.append(&self.button(
                     &format!("{}:check", p.name),
                     &view::Button {
@@ -1746,20 +1748,20 @@ impl Drawer {
 
     fn render_doctor(self: &Rc<Self>, s: &Snapshot) {
         let d = &s.doctor;
-        let c = card(&[if d.broken() { "bad" } else { "plain" }]);
+        let c = card(if d.broken() { &["stop"] } else { &[] });
         let row = heading("OPENVPN3", "");
         let (state, class) = if d.unsupported.is_some() {
-            ("NO DRIVER", "off")
+            ("NO DRIVER", "idle")
         } else if d.not_installed {
-            ("NOT FOUND", "bad")
+            ("NOT FOUND", "stop")
         } else if d.broken() {
-            ("BROKEN", "bad")
+            ("BROKEN", "stop")
         } else if !d.outdated.is_empty() {
-            ("OUTDATED", "wait")
+            ("OUTDATED", "caution")
         } else if d.checked == 0 {
-            ("NOT CHECKED", "off")
+            ("NOT CHECKED", "idle")
         } else {
-            ("FINE", "held")
+            ("FINE", "frost")
         };
         row.append(&label(state, &["t-label", "phase", class]));
         c.append(&row);
@@ -1784,7 +1786,7 @@ impl Drawer {
             c.append(&wrapped("These openvpn3 services still run code that has been replaced. They restart when idle; the next session may need them restarted (`sudo pkill -f openvpn3-service-`).", &["dim"]));
         }
         let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        btns.add_css_class("buttons");
+        btns.add_css_class("actions");
         if d.broken() && !self.cfg.borrow().doctor.repair.trim().is_empty() {
             btns.append(&self.button(
                 "doctor:repair",
@@ -1836,11 +1838,10 @@ impl Drawer {
         for e in &s.history {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             let class = match e.what.as_str() {
-                "connected" | "reconnected" | "recovered" | "repaired" => "held",
-                "stale" => "stale",
-                "failed" | "dropped" | "broken" => "bad",
-                "reconnecting" | "signin" => "wait",
-                _ => "off",
+                "connected" | "reconnected" | "recovered" | "repaired" => "frost",
+                "stale" | "failed" | "dropped" | "broken" => "stop",
+                "reconnecting" | "signin" => "caution",
+                _ => "idle",
             };
             let who = if e.profile.is_empty() {
                 "openvpn3"

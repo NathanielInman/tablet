@@ -36,7 +36,7 @@ gtk4-layer-shell; `.github/scripts/gtk4-layer-shell.sh` is how CI gets it.
 
 Parsers are pure functions over plain data and are tested against recorded
 samples in `crates/tablet-core/fixtures/` (busctl `GetAll` dumps of
-openvpn3 sessions and a resolved link, waybar CSS). Add a recorded sample
+openvpn3 sessions and a resolved link). Add a recorded sample
 when you touch a parser, and replace every address, host, path and id
 first.
 
