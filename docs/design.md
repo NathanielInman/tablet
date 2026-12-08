@@ -448,7 +448,10 @@ you move again.
 
 When the daemon's stream ends, or no snapshot comes for 20 seconds, the chip
 says `offline`, a notice says when this is from, the clocks stop and the
-buttons are off until it is back.
+buttons are off until it is back. The drawer follows the daemon with
+bar-anchor's `link`: it reconnects every 0.8 seconds, skips a line it cannot
+read (a newer daemon's event) instead of dropping the stream, and tells a
+daemon that came back that it is open (`board_visible`).
 
 The drawer redraws its clocks (durations, "checked 40s ago") every second
 while open and rebuilds a tab only when what it shows changed, so hover and
@@ -463,10 +466,12 @@ pointer on the panel only; while the drawer is open Hyprland binds the mouse
 buttons to a non-consuming event, which reports presses elsewhere, and closing
 gives up the keyboard and the pointer before the close animation. A press on
 the bar icon closes the drawer, and the toggle the bar then sends for that
-press is dropped. Without Hyprland's Lua config (0.55), or with a touch
+press is dropped, unless it names another tab. A toggle for the tab that is
+open (or naming none) closes the drawer; one for another tab switches to it,
+and so does `show --tab`. Without Hyprland's Lua config (0.55), or with a touch
 screen, the surface takes the pointer everywhere: a click on its own monitor
 closes it and is spent. Before it quits, the drawer takes its binds out of
-Hyprland. Two drawers never run at once: one that finds another listening
+Hyprland, on a `quit` from the daemon and on SIGTERM or SIGINT alike. Two drawers never run at once: one that finds another listening
 (a daemon that crashed was started over before its drawer came back) exits.
 
 ## Look

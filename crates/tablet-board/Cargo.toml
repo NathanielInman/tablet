@@ -14,6 +14,5 @@ publish = false
 tablet-core = { path = "../tablet-core" }
 bar-anchor = { workspace = true, features = ["gtk"] }
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
-gtk4-layer-shell = "0.8"
 async-channel = "2"
 serde_json.workspace = true

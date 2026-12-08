@@ -1,63 +1,49 @@
 //! Startup: the look, the daemon subscription, and a watch that reads
-//! Tablet's config again when it changes.
+//! Tablet's config again when it changes. The startup steps every drawer
+//! shares are bar-anchor's `boot`.
 
-use crate::drawer::{Drawer, Msg};
+use crate::drawer::{Board, Msg};
+use bar_anchor::link::{self, Link};
+use bar_anchor::{boot, drawer, look};
+use gtk::glib;
 use gtk::prelude::*;
-use gtk::{gio, glib};
-use std::cell::RefCell;
-use std::time::Duration;
 use tablet_core::config::Config;
-use tablet_core::protocol::SubKind;
+use tablet_core::protocol::{Event, Request, SubKind};
 
 /// Tablet's own widgets, over bar-anchor's shared look.
 const APP_CSS: &str = include_str!("style.css");
 
-thread_local! {
-    static WATCHES: RefCell<Vec<gio::FileMonitor>> = const { RefCell::new(Vec::new()) };
-}
-
-fn watch(path: std::path::PathBuf, on_change: impl Fn() + 'static) {
-    let file = gio::File::for_path(&path);
-    if let Ok(m) = file.monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) {
-        m.connect_changed(move |_, _, _, ev| {
-            if matches!(
-                ev,
-                gio::FileMonitorEvent::ChangesDoneHint
-                    | gio::FileMonitorEvent::Created
-                    | gio::FileMonitorEvent::Deleted
-            ) {
-                on_change();
+/// Follows the daemon's board events on a thread, reconnecting forever. A
+/// line this drawer cannot read is skipped.
+fn follow(tx: async_channel::Sender<Msg>) {
+    let sock = tablet_core::paths::socket_path();
+    let hello = serde_json::to_string(&Request::Subscribe {
+        kind: SubKind::Board,
+    })
+    .expect("a request is JSON");
+    link::follow(
+        "tablet-board",
+        move || {
+            // An impostor's socket would be believed about the VPN.
+            if let Some(dir) = sock.parent() {
+                tablet_core::paths::check_own(dir)?;
             }
-        });
-        WATCHES.with(|w| w.borrow_mut().push(m));
-    }
-}
-
-/// Keeps a subscription to the daemon open, reconnecting forever.
-fn connection(tx: async_channel::Sender<Msg>) {
-    loop {
-        if let Ok(events) = tablet_core::protocol::subscribe(SubKind::Board) {
-            for ev in events {
-                match ev {
-                    Ok(e) => {
-                        if tx.send_blocking(Msg::Event(e)).is_err() {
-                            return;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-        if tx.send_blocking(Msg::Lost).is_err() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(800));
-    }
+            link::connect_unix(&sock, &hello)
+        },
+        |line| serde_json::from_str::<Event>(line).ok(),
+        move |l| {
+            let msg = match l {
+                Link::Up => Msg::Up,
+                Link::Event(e) => Msg::Event(e),
+                Link::Down => Msg::Lost,
+            };
+            tx.send_blocking(msg).is_ok()
+        },
+    );
 }
 
 pub fn main() -> glib::ExitCode {
-    if std::env::args().any(|a| a == "--version" || a == "-V") {
-        println!("tablet-board {}", env!("CARGO_PKG_VERSION"));
+    if boot::version_flag("tablet-board", env!("CARGO_PKG_VERSION")) {
         return glib::ExitCode::SUCCESS;
     }
     // A dev build that was pointed away from the installed Tablet is another
@@ -69,12 +55,7 @@ pub fn main() -> glib::ExitCode {
         // SAFETY: nothing else runs yet.
         unsafe { std::env::set_var("BAR_ANCHOR_RUNTIME_DIR", dir) };
     }
-    let app = gtk::Application::builder()
-        .application_id("io.github.nathanielinman.Tablet")
-        // The daemon decides when a drawer starts; a second one (a dev build)
-        // must not hand itself to the first over D-Bus.
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
+    let app = boot::application("io.github.nathanielinman.Tablet");
     // `--shot <png> <snapshot.json> [tab]`: draws the panel for a saved
     // snapshot into a PNG and exits, without a layer surface (for checking
     // the layout under a headless backend such as broadway).
@@ -83,18 +64,15 @@ pub fn main() -> glib::ExitCode {
         .iter()
         .position(|a| a == "--shot")
         .map(|i| args[i + 1..].to_vec());
-    let built = std::rc::Rc::new(std::cell::Cell::new(false));
-    app.connect_activate(move |app| {
-        if built.replace(true) {
-            return;
-        }
-        if shot.is_none() && !gtk4_layer_shell::is_supported() {
+    boot::on_activate_once(&app, move |app| {
+        if shot.is_none() && !drawer::layer_shell_available() {
             eprintln!("tablet-board: this compositor does not support wlr-layer-shell");
         }
         let (tx, rx) = async_channel::unbounded::<Msg>();
         // One drawer open at a time across the apps: another app's drawer
-        // opening closes this one.
-        let drawers = {
+        // opening closes this one. Not boot::join_drawers: a drawer that
+        // finds another one listening exits, and only the error says so.
+        let drawers = if shot.is_none() {
             let tx = tx.clone();
             bar_anchor::drawers::listen("tablet", move || {
                 let _ = tx.send_blocking(Msg::OtherDrawerOpened);
@@ -108,43 +86,47 @@ pub fn main() -> glib::ExitCode {
                 }
             })
             .ok()
+        } else {
+            None
         };
-        let drawer = Drawer::new(app, tx.clone(), shot.is_none());
+        let board = Board::new(app, tx.clone(), shot.is_some());
         // The drawers' shared look, Tablet's own widgets over it, and the
         // overrides in ~/.config/bar-anchor/style.css and Tablet's style.css.
-        bar_anchor::look::install(
-            drawer.window(),
+        look::install(
+            board.drawer().window(),
             "tablet",
             APP_CSS,
             Some(tablet_core::paths::style_file()),
         );
-        bar_anchor::look::set_font(Config::load().0.theme.font.as_deref());
-        if let Some(a) = &shot {
-            let out = a
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "tablet-board.png".into());
-            let snap = a
-                .get(1)
-                .and_then(|f| std::fs::read_to_string(f).ok())
-                .and_then(|t| serde_json::from_str(&t).ok());
-            drawer.shoot(out, snap, a.get(2).cloned(), app.clone());
-            return;
-        }
-        {
-            let tx = tx.clone();
-            watch(tablet_core::paths::config_file(), move || {
-                let _ = tx.send_blocking(Msg::Config);
-            });
-        }
-        std::mem::forget(app.hold());
-        std::thread::spawn(move || connection(tx));
-        glib::spawn_future_local(async move {
-            let _drawers = drawers;
-            while let Ok(msg) = rx.recv().await {
-                drawer.handle(msg);
-            }
+        look::set_font(Config::load().0.theme.font.as_deref());
+        // A logout, an upgrade or Ctrl+C: give the mouse binds back first.
+        boot::on_terminate({
+            let (d, app) = (board.drawer().clone(), app.clone());
+            move || d.quit(&app)
         });
+        let watches = match &shot {
+            Some(a) => {
+                let out = a
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "tablet-board.png".into());
+                let snap = a
+                    .get(1)
+                    .and_then(|f| std::fs::read_to_string(f).ok())
+                    .and_then(|t| serde_json::from_str(&t).ok());
+                board.shoot(out, snap, a.get(2).cloned(), app.clone());
+                vec![]
+            }
+            None => {
+                follow(tx.clone());
+                let tx = tx.clone();
+                boot::watch_files([tablet_core::paths::config_file()], move || {
+                    let _ = tx.send_blocking(Msg::Config);
+                })
+            }
+        };
+        let b = board.clone();
+        boot::run_loop(rx, (drawers, watches, board), move |msg| b.handle(msg));
     });
     app.run_with_args::<&str>(&[])
 }

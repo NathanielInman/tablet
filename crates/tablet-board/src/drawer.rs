@@ -4,12 +4,9 @@
 //! openvpn3's health; History has what happened.
 
 use bar_anchor::Anchor;
-use bar_anchor::motion::{Motion, Spring};
-use bar_anchor::outside::Outside;
-use bar_anchor::stage::Stage;
+use bar_anchor::drawer::{self, Close, Drawer, Opening, Options, Presence, ToggleAction};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
-use gtk4_layer_shell::{Edge as LsEdge, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -24,6 +21,8 @@ pub enum Msg {
     /// Another app's drawer opened: close this one.
     OtherDrawerOpened,
     Event(Event),
+    /// The daemon is there (again).
+    Up,
     /// The daemon's stream ended: what is shown is the last there was.
     Lost,
     /// The config changed.
@@ -253,21 +252,6 @@ fn set_state(w: &impl IsA<gtk::Widget>, class: &str) {
     w.add_css_class(class);
 }
 
-fn find_monitor(name: &str) -> Option<gdk::Monitor> {
-    let display = gdk::Display::default()?;
-    let list = display.monitors();
-    (0..list.n_items())
-        .filter_map(|i| list.item(i).and_downcast::<gdk::Monitor>())
-        .find(|m| m.connector().is_some_and(|c| c == name))
-}
-
-/// Sends a request the drawer does not need an answer to.
-fn send_quiet(req: Request) {
-    std::thread::spawn(move || {
-        let _ = tablet_core::protocol::request(&req);
-    });
-}
-
 /// Sends a command the user gave and reports what it did, or why it could
 /// not, in the notice line.
 fn send_with(tx: &async_channel::Sender<Msg>, req: Request) {
@@ -349,15 +333,10 @@ struct Ticker {
     text: Box<dyn Fn(f64) -> String>,
 }
 
-pub struct Drawer {
-    window: gtk::ApplicationWindow,
-    /// Closes the drawer on an outside press, which still lands. Only a
-    /// layer surface has one.
-    outside: Option<Rc<Outside>>,
+pub struct Board {
+    /// The window, how it opens and closes, and its timers.
+    drawer: Rc<Drawer>,
     tx: async_channel::Sender<Msg>,
-    stage: Stage,
-    spring: Spring,
-    visible: Cell<bool>,
     snap: RefCell<Option<Snapshot>>,
     cfg: RefCell<Config>,
     tab: Cell<Tab>,
@@ -398,21 +377,10 @@ pub struct Drawer {
     areas: RefCell<Vec<gtk::DrawingArea>>,
 }
 
-impl Drawer {
-    pub fn new(app: &gtk::Application, tx: async_channel::Sender<Msg>, layer: bool) -> Rc<Drawer> {
+impl Board {
+    /// `shot` is screenshot mode: a plain window, alone, with no daemon.
+    pub fn new(app: &gtk::Application, tx: async_channel::Sender<Msg>, shot: bool) -> Rc<Board> {
         let (cfg, _) = Config::load();
-        let window = gtk::ApplicationWindow::new(app);
-        window.set_decorated(false);
-        window.set_title(Some("Tablet"));
-        if layer {
-            window.init_layer_shell();
-            window.set_layer(Layer::Overlay);
-            window.set_namespace(Some("tablet"));
-            for e in [LsEdge::Top, LsEdge::Bottom, LsEdge::Left, LsEdge::Right] {
-                window.set_anchor(e, true);
-            }
-            window.set_exclusive_zone(0);
-        }
 
         let lamp = label(DOT, &["lamp", "idle"]);
         lamp.set_valign(gtk::Align::Center);
@@ -470,26 +438,30 @@ impl Drawer {
         panel.append(&tabrow);
         panel.append(&scroll);
         panel.append(&foot);
-        let spring = Spring::new(&panel, Motion::PANEL);
-        let stage = Stage::new(
-            &spring,
-            cfg.drawer.width,
-            cfg.drawer.max_height,
-            cfg.drawer.gap,
+        let drawer = Drawer::new(
+            app,
+            &panel,
+            Options {
+                layer: !shot && drawer::layer_shell_available(),
+                // A plain window the panel is centered in.
+                plain_size: (cfg.drawer.width as i32 + 120, 1000),
+                join_drawers: !shot,
+                width: cfg.drawer.width,
+                max_height: cfg.drawer.max_height,
+                gap: cfg.drawer.gap,
+                ..Options::new("tablet", "Tablet")
+            },
         );
-        if !layer {
-            // A plain window the panel is centered in.
-            window.set_default_size(cfg.drawer.width as i32 + 120, 1000);
+        if !shot {
+            // The daemon hears whether the drawer is open, again after it
+            // comes back.
+            drawer.set_presence(Presence::new(|visible| {
+                let _ = tablet_core::protocol::request(&Request::BoardVisible { visible });
+            }));
         }
-        window.set_child(Some(&stage));
-        let outside = layer.then(|| Outside::new(&window, "tablet"));
-        let d = Rc::new(Drawer {
-            window,
-            outside,
+        let d = Rc::new(Board {
+            drawer,
             tx,
-            stage,
-            spring,
-            visible: Cell::new(false),
             snap: RefCell::new(None),
             cfg: RefCell::new(cfg),
             tab: Cell::new(Tab::Now),
@@ -521,31 +493,6 @@ impl Drawer {
     }
 
     fn connect(self: &Rc<Self>) {
-        {
-            let w = Rc::downgrade(self);
-            self.stage.connect_outside(move || {
-                if let Some(d) = w.upgrade() {
-                    d.hide();
-                }
-            });
-            if let Some(outside) = &self.outside {
-                let w = Rc::downgrade(self);
-                outside.connect(move || {
-                    if let Some(d) = w.upgrade() {
-                        d.hide();
-                    }
-                });
-            }
-            let w = Rc::downgrade(self);
-            self.stage.connect_placed(move |(x, y)| {
-                if let Some(d) = w.upgrade() {
-                    d.spring.set_origin(x, y);
-                    if let Some(o) = &d.outside {
-                        o.placed(d.stage.rect());
-                    }
-                }
-            });
-        }
         for (tab, b) in &self.tabs {
             let w = Rc::downgrade(self);
             let tab = *tab;
@@ -573,61 +520,83 @@ impl Drawer {
                     d.down.borrow_mut().remove(&key.to_lower());
                 }
             });
-            self.window.add_controller(keys);
+            self.drawer.window().add_controller(keys);
             // A key let go of elsewhere is never heard of here.
             let w = Rc::downgrade(self);
-            self.window.connect_is_active_notify(move |_| {
+            self.drawer.window().connect_is_active_notify(move |_| {
                 if let Some(d) = w.upgrade() {
                     d.down.borrow_mut().clear();
                 }
             });
         }
+        // The clocks, the traffic and the graphs move only while it is open.
         let w = Rc::downgrade(self);
-        glib::timeout_add_local(Duration::from_secs(1), move || {
-            let Some(d) = w.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            if d.visible.get() {
+        self.drawer.every(Duration::from_secs(1), move || {
+            if let Some(d) = w.upgrade() {
                 d.tick();
             }
-            glib::ControlFlow::Continue
+        });
+        // What one open was about is forgotten when it closes.
+        let w = Rc::downgrade(self);
+        self.drawer.on_close(move |_| {
+            if let Some(d) = w.upgrade() {
+                d.tabbing.set(false);
+                d.unfocused.set(false);
+                d.again.borrow_mut().take();
+                d.down.borrow_mut().clear();
+                d.since.borrow_mut().clear();
+            }
         });
     }
 
-    pub fn window(&self) -> &gtk::ApplicationWindow {
-        &self.window
+    pub fn drawer(&self) -> &Rc<Drawer> {
+        &self.drawer
     }
 
     pub fn handle(self: &Rc<Self>, msg: Msg) {
         match msg {
-            Msg::OtherDrawerOpened => self.hide(),
+            Msg::OtherDrawerOpened => {
+                self.drawer.close(Close::OtherDrawer);
+            }
             Msg::Event(Event::Snapshot { snapshot }) => {
                 *self.snap.borrow_mut() = Some(*snapshot);
                 self.heard.set(tablet_core::now());
                 if self.lost.take().is_some() {
                     self.built.borrow_mut().clear();
                 }
-                if self.visible.get() {
+                if self.drawer.is_open() {
                     self.render();
                 }
             }
+            Msg::Up => self.drawer.reconnected(),
             Msg::Lost => self.lose(),
             Msg::Event(Event::Show { anchor, tab }) => self.show(anchor, tab),
             Msg::Event(Event::Toggle { anchor, tab }) => {
-                if self.visible.get() {
-                    self.hide();
-                } else if !self.swallow_toggle() {
-                    self.show(anchor, tab);
+                // The same tab, or none named: open or close. Another tab:
+                // switch to it.
+                let same = tab
+                    .as_deref()
+                    .and_then(Tab::named)
+                    .is_none_or(|t| t == self.tab.get());
+                match self.drawer.toggle(same) {
+                    ToggleAction::Hide => {
+                        self.drawer.close(Close::Asked);
+                    }
+                    ToggleAction::Open | ToggleAction::Switch => self.show(anchor, tab),
+                    ToggleAction::Ignore => {}
                 }
             }
-            Msg::Event(Event::Hide) => self.hide(),
-            Msg::Event(Event::Quit) => self.quit(),
+            Msg::Event(Event::Hide) => {
+                self.drawer.close(Close::Asked);
+            }
+            // Exits, leaving nothing behind in the compositor.
+            Msg::Event(Event::Quit) => self.drawer.exit(0),
             Msg::Config => {
                 // A broken config leaves the last one that worked.
                 if let Ok(cfg) = Config::read() {
                     let cfg = cfg.unwrap_or_default();
                     bar_anchor::look::set_font(cfg.theme.font.as_deref());
-                    self.stage.set_geometry(
+                    self.drawer.set_geometry(
                         cfg.drawer.width,
                         cfg.drawer.max_height,
                         cfg.drawer.gap,
@@ -635,7 +604,7 @@ impl Drawer {
                     *self.cfg.borrow_mut() = cfg;
                 }
                 self.built.borrow_mut().clear();
-                if self.visible.get() {
+                if self.drawer.is_open() {
                     self.render();
                 }
             }
@@ -658,39 +627,8 @@ impl Drawer {
     ) {
         *self.snap.borrow_mut() = snap;
         self.show(None, Some(tab.unwrap_or_else(|| "now".into())));
-        // Holds the drawer: nothing else does in this mode.
-        let d = self.clone();
-        glib::timeout_add_local_once(Duration::from_millis(1200), move || {
-            d.spring.settle();
-            d.tick();
-            // Take the first frame GTK has a picture of (the clocks keep
-            // invalidating it), trying for a few seconds.
-            let tries = Rc::new(Cell::new(0));
-            glib::timeout_add_local(Duration::from_millis(100), move || {
-                let widget: gtk::Widget = d.spring.clone().upcast();
-                let (wd, ht) = (widget.width(), widget.height());
-                let paintable = gtk::WidgetPaintable::new(Some(&widget));
-                let snapshot = gtk::Snapshot::new();
-                paintable.snapshot(&snapshot, wd as f64, ht as f64);
-                tries.set(tries.get() + 1);
-                match (
-                    snapshot.to_node(),
-                    widget.native().and_then(|n| n.renderer()),
-                ) {
-                    (Some(node), Some(renderer)) => {
-                        let tex = renderer.render_texture(&node, None);
-                        match tex.save_to_png(&out) {
-                            Ok(()) => println!("{out} {wd}x{ht}"),
-                            Err(e) => eprintln!("tablet-board: {e}"),
-                        }
-                    }
-                    _ if tries.get() < 50 => return glib::ControlFlow::Continue,
-                    _ => eprintln!("tablet-board: nothing to draw ({wd}x{ht})"),
-                }
-                app.quit();
-                glib::ControlFlow::Break
-            });
-        });
+        self.drawer
+            .shoot(out.into(), Duration::from_millis(1200), app);
     }
 
     fn flash(self: &Rc<Self>, text: String, error: bool) {
@@ -719,7 +657,7 @@ impl Drawer {
             self.lost
                 .set(Some(if at > 0.0 { at } else { tablet_core::now() }));
             self.built.borrow_mut().clear();
-            if self.visible.get() {
+            if self.drawer.is_open() {
                 self.render();
             }
         }
@@ -782,7 +720,7 @@ impl Drawer {
                 return glib::Propagation::Proceed;
             }
             gdk::Key::Escape => {
-                self.hide();
+                self.drawer.close(Close::Escape);
                 return glib::Propagation::Stop;
             }
             _ => {}
@@ -802,7 +740,7 @@ impl Drawer {
         match key {
             gdk::Key::Return | gdk::Key::KP_Enter => {
                 let on_button = self.tabbing.get()
-                    && gtk::prelude::GtkWindowExt::focus(&self.window)
+                    && gtk::prelude::GtkWindowExt::focus(self.drawer.window())
                         .is_some_and(|w| w.is::<gtk::Button>());
                 if on_button {
                     return glib::Propagation::Proceed;
@@ -871,14 +809,6 @@ impl Drawer {
             .is_some_and(|(n, at)| n == name && tablet_core::now() - at < SETTLES.as_secs_f64())
     }
 
-    /// Exits, leaving nothing behind in the compositor.
-    fn quit(&self) {
-        if let Some(o) = &self.outside {
-            o.shutdown();
-        }
-        std::process::exit(0)
-    }
-
     /// Notes what is on offer now. What was not a moment ago is not meant by
     /// a press that was on its way when it came.
     fn offer(&self, name: &str) {
@@ -921,78 +851,36 @@ impl Drawer {
     }
 
     fn show(self: &Rc<Self>, anchor: Option<Anchor>, tab: Option<String>) {
-        if let Some(o) = &self.outside {
-            o.opened();
-        }
-        if let Some(name) = anchor.as_ref().and_then(|a| a.monitor.clone())
-            && let Some(m) = find_monitor(&name)
-        {
-            self.window.set_monitor(Some(&m));
-        }
-        // Out of the bar, whichever edge it is on.
-        self.spring.set_motion(
-            Motion::PANEL.from_bar(anchor.as_ref().filter(|a| !a.center).map(|a| a.edge)),
-        );
-        self.stage.set_anchor(anchor);
-        let was_visible = self.visible.replace(true);
-        // Open on the tab that was asked for, else on what needs you:
-        // openvpn3's health when it is broken, else Now.
         let asked = tab.as_deref().and_then(Tab::named);
-        if !was_visible {
-            bar_anchor::drawers::opened("tablet");
-            let broken = self
-                .snap
-                .borrow()
-                .as_ref()
-                .is_some_and(|s| s.lamp == "broken");
-            self.tab
-                .set(asked.unwrap_or(if broken { Tab::Doctor } else { Tab::Now }));
-            self.built.borrow_mut().clear();
-            self.tabbing.set(false);
-            self.unfocused.set(false);
-            self.again.borrow_mut().take();
-            self.down.borrow_mut().clear();
-            self.since.borrow_mut().clear();
-            // A minute with a hole in it is not a minute.
-            let now = tablet_core::now();
-            self.graphs.borrow_mut().retain(|_, t| now - t.at < 5.0);
-        }
-        self.render();
-        self.window.set_visible(true);
-        self.window.present();
-        if !was_visible {
-            // GTK focuses the first button by itself; nothing is focused
-            // until you move there.
-            gtk::prelude::GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
-        }
-        if !was_visible {
-            self.spring.play_in(0);
-            send_quiet(Request::BoardVisible { visible: true });
-        }
-    }
-
-    /// Whether a toggle is the rest of the click on the bar icon that closed
-    /// the drawer.
-    fn swallow_toggle(&self) -> bool {
-        self.outside.as_ref().is_some_and(|o| o.swallow_toggle())
-    }
-
-    fn hide(self: &Rc<Self>) {
-        if !self.visible.replace(false) {
-            return;
-        }
-        if let Some(o) = &self.outside {
-            o.closing();
-        }
-        let w = Rc::downgrade(self);
-        self.spring.play_out(move || {
-            if let Some(d) = w.upgrade()
-                && !d.visible.get()
-            {
-                d.window.set_visible(false);
+        let me = self.clone();
+        self.drawer.open(anchor, move |opening| {
+            match opening {
+                // Open on the tab that was asked for, else on what needs you:
+                // openvpn3's health when it is broken, else Now.
+                Opening::Fresh => {
+                    let broken = me
+                        .snap
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|s| s.lamp == "broken");
+                    me.tab
+                        .set(asked.unwrap_or(if broken { Tab::Doctor } else { Tab::Now }));
+                    me.built.borrow_mut().clear();
+                    // A minute with a hole in it is not a minute.
+                    let now = tablet_core::now();
+                    me.graphs.borrow_mut().retain(|_, t| now - t.at < 5.0);
+                }
+                // Open already: on the tab asked for, if any.
+                Opening::Again => {
+                    if let Some(t) = asked
+                        && me.tab.replace(t) != t
+                    {
+                        me.built.borrow_mut().clear();
+                    }
+                }
             }
+            me.render();
         });
-        send_quiet(Request::BoardVisible { visible: false });
     }
 
     /// Every second while open: samples the tunnels' traffic, redraws the
@@ -1071,7 +959,7 @@ impl Drawer {
             return;
         }
         *self.built.borrow_mut() = sig;
-        let focused = gtk::prelude::GtkWindowExt::focus(&self.window)
+        let focused = gtk::prelude::GtkWindowExt::focus(self.drawer.window())
             .map(|w| w.widget_name().to_string())
             .filter(|n| n.contains(':'));
         self.tickers.borrow_mut().clear();
@@ -1089,7 +977,7 @@ impl Drawer {
             // Back on the same button, or on none: never on its neighbor.
             let same = named(&self.ask, &name).or_else(|| named(&self.content, &name));
             if same.is_none_or(|w| !w.grab_focus()) {
-                gtk::prelude::GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
+                gtk::prelude::GtkWindowExt::set_focus(self.drawer.window(), None::<&gtk::Widget>);
                 self.unfocused.set(true);
             }
         }
