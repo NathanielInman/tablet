@@ -34,7 +34,9 @@ for whatever you change.
 bus; CI runs it too). CI also runs `cargo deny check`. The drawer needs
 gtk4-layer-shell; CI builds it with bar-anchor's `gtk4-layer-shell` action,
 and a `v*` tag is released by bar-anchor's shared release workflow after
-this repo's own checks (`.github/workflows/release.yml`).
+this repo's own checks (`.github/workflows/release.yml`). A release's notes
+are `docs/releases/<version>.md`, in plain words for whoever installs it;
+the release fails without them.
 
 Parsers are pure functions over plain data and are tested against recorded
 samples in `crates/tablet-core/fixtures/` (busctl `GetAll` dumps of

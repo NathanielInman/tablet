@@ -59,3 +59,4 @@ jobs:
       build-args: -p tablet -p tablet-board
       include: packaging/completions packaging/man packaging/systemd packaging/polkit packaging/examples
       test: true
+      notes-file: docs/releases/{version}.md
