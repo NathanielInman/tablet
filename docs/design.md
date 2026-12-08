@@ -486,8 +486,8 @@ meaning: a held tunnel is frost, as its lamp in the bar; on its way
 and broken are stop; off is idle; a check that passed is go. Layers, lowest
 first: the tokens and bar-anchor's base stylesheet, Tablet's `style.css`,
 `theme.font`, `~/.config/bar-anchor/style.css` (every drawer), then
-`~/.config/tablet/style.css`. The two override files are read when the
-drawer starts.
+`~/.config/tablet/style.css`. Edits to either override file apply at once,
+while the drawer runs (bar-anchor's `look` watches them).
 
 ## Protocol
 
