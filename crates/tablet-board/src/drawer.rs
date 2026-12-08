@@ -3,10 +3,10 @@
 //! has the probes, the tunnel's DNS and openvpn3's counters; Doctor has
 //! openvpn3's health; History has what happened.
 
-use crate::anim::{Motion, Spring};
-use crate::stage::Stage;
 use bar_anchor::Anchor;
+use bar_anchor::motion::{Motion, Spring};
 use bar_anchor::outside::Outside;
+use bar_anchor::stage::Stage;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use gtk4_layer_shell::{Edge as LsEdge, Layer, LayerShell};
@@ -927,15 +927,10 @@ impl Drawer {
         {
             self.window.set_monitor(Some(&m));
         }
-        self.spring.set_motion(Motion {
-            // Out of the bar, whichever edge it is on.
-            from_dy: match anchor.as_ref().map(|a| a.edge) {
-                Some(bar_anchor::Edge::Top) => -Motion::PANEL.from_dy,
-                Some(bar_anchor::Edge::Left | bar_anchor::Edge::Right) => 0.0,
-                _ => Motion::PANEL.from_dy,
-            },
-            ..Motion::PANEL
-        });
+        // Out of the bar, whichever edge it is on.
+        self.spring.set_motion(
+            Motion::PANEL.from_bar(anchor.as_ref().filter(|a| !a.center).map(|a| a.edge)),
+        );
         self.stage.set_anchor(anchor);
         let was_visible = self.visible.replace(true);
         // Open on the tab that was asked for, else on what needs you:

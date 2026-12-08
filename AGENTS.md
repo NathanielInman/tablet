@@ -22,8 +22,9 @@ for whatever you change.
   trait (`driver/`: openvpn3 and the zbus glue in `driver/dbus.rs` on Linux,
   `driver/unsupported.rs` elsewhere), the CLI and the waybar module (one
   binary, `tablet`).
-- `tablet-board`: the Linux GTK4 layer-shell drawer. `anim.rs` and
-  `stage.rs` came from Tannoy's board.
+- `tablet-board`: the Linux GTK4 layer-shell drawer. How it opens and
+  where it sits (the spring and the stage) are bar-anchor's, as in every
+  drawer of the suite; nothing in it is drawn scaled.
 
 ## Build and test
 
