@@ -1,39 +1,58 @@
 #!/usr/bin/env bash
-# Before a push: clippy for every platform this repo claims (`platforms` in
-# docs/assets/suite.toml; all three when there is none), so a Windows or
-# macOS break shows up here instead of in CI. Linux is built by the normal
-# checks. Installed per clone, outside the work tree (AGENTS.md, Platforms):
-# `install -m755 .githooks/pre-push "$(git rev-parse --git-common-dir)/hooks/pre-push"`.
+# The pre-push hook every drawer app shares. Apps copy it verbatim to
+# .githooks/pre-push; a change is made here in bar-anchor and copied out, so
+# the copies never drift:
+#
+#   cp ../bar-anchor/tools/pre-push .githooks/pre-push
+#
+# Before a push: rustfmt, then clippy for every platform this repo must build
+# on (`checked` in docs/assets/suite.toml, else `platforms`; all three when
+# there is neither), so a format slip or a Windows or macOS break shows up
+# here instead of in CI. The platform this runs on is checked natively; the
+# others with --target.
+# Turned on per clone with `git config core.hooksPath .githooks`.
 # Needs `rustup target add x86_64-pc-windows-gnu aarch64-apple-darwin` and,
 # for crates with C code, mingw-w64-gcc.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-# CI checks formatting first; it is the cheapest thing to catch here.
-echo "pre-push: cargo fmt --check" >&2
-if ! cargo fmt --all -- --check >/dev/null; then
-  echo "error: the code is not formatted; run cargo fmt --all and commit" >&2
+echo "pre-push: rustfmt" >&2
+if ! cargo fmt --all --check; then
+  echo "error: code is not formatted; run cargo fmt --all and commit" >&2
   exit 1
 fi
 suite=docs/assets/suite.toml
 if [[ -f $suite ]]; then
-  platforms="$(python3 -c 'import sys, tomllib; print(" ".join(tomllib.load(open(sys.argv[1], "rb")).get("platforms", [])))' "$suite")"
+  platforms="$(python3 -c 'import sys, tomllib; t = tomllib.load(open(sys.argv[1], "rb")); print(" ".join(t.get("checked") or t.get("platforms", [])))' "$suite")"
 else
   platforms="linux windows macos"
 fi
+case "$(uname -s)" in
+  Linux) host=linux ;;
+  Darwin) host=macos ;;
+  MINGW* | MSYS* | CYGWIN*) host=windows ;;
+  *) host= ;;
+esac
 run=()
 command -v lowprio >/dev/null && run=(lowprio)
 for p in $platforms; do
   case $p in
+    linux) target=x86_64-unknown-linux-gnu ;;
     windows) target=x86_64-pc-windows-gnu ;;
     macos) target=aarch64-apple-darwin ;;
     *) continue ;;
   esac
-  if ! rustup target list --installed | grep -qx "$target"; then
+  # The host builds without --target, so it shares the normal build cache.
+  if [[ $p == "$host" ]]; then
+    target=
+  elif [[ $p == linux ]]; then
+    # Cross-checking Linux needs its C libraries; CI builds it instead.
+    continue
+  elif ! rustup target list --installed | grep -qx "$target"; then
     echo "pre-push: skipped $p; run rustup target add $target to check it" >&2
     continue
   fi
-  echo "pre-push: clippy for $p ($target)" >&2
-  if ! "${run[@]}" cargo clippy --workspace --all-targets --locked --target "$target" -- -D warnings; then
+  echo "pre-push: clippy for $p (${target:-host})" >&2
+  if ! ${run[@]+"${run[@]}"} cargo clippy --workspace --all-targets --locked ${target:+--target "$target"} -- -D warnings; then
     echo "error: the $p build is broken; fix it before pushing" >&2
     exit 1
   fi

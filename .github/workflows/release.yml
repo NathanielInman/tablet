@@ -4,7 +4,7 @@ on:
   push:
     tags: ["v*"]
 
-# Only the job that publishes may write.
+# Only the job that publishes may write (in the shared workflow).
 permissions:
   contents: read
 
@@ -16,8 +16,6 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      PKG_CONFIG_PATH: /usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -33,7 +31,8 @@ jobs:
             exit 1
           fi
       - name: Libraries
-        run: .github/scripts/gtk4-layer-shell.sh
+        timeout-minutes: 15
+        uses: NathanielInman/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.0
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
@@ -47,66 +46,16 @@ jobs:
         with:
           command: check bans licenses sources
 
-  build:
-    needs: check
-    name: build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          targets: ${{ matrix.target }}
-      - name: Libraries
-        run: .github/scripts/gtk4-layer-shell.sh
-      - name: Test
-        env:
-          PKG_CONFIG_PATH: /usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/aarch64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig
-        run: cargo test --workspace --locked
-      - name: Build
-        env:
-          PKG_CONFIG_PATH: /usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/aarch64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig
-        run: cargo build --release --locked --target ${{ matrix.target }} -p tablet -p tablet-board
-      - name: Package
-        run: |
-          mkdir dist
-          for b in tablet tablet-board; do cp "target/${{ matrix.target }}/release/$b" dist/; done
-          cp README.md LICENSE dist/
-          cp -r packaging/completions packaging/man packaging/systemd packaging/polkit packaging/examples dist/
-          tar -czf "tablet-${{ matrix.target }}.tar.gz" -C dist .
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: tablet-${{ matrix.target }}
-          path: tablet-${{ matrix.target }}.tar.gz
-
+  # Build, package, checksum and publish: the release every drawer app
+  # shares.
   release:
-    needs: build
-    runs-on: ubuntu-24.04
+    needs: check
+    uses: NathanielInman/bar-anchor/.github/workflows/release.yml@v0.4.0
     permissions:
       contents: write
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          path: artifacts
-          merge-multiple: true
-      - name: Checksums
-        run: |
-          cd artifacts
-          sha256sum tablet-* > SHA256SUMS
-          cat SHA256SUMS
-      - name: Publish the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" artifacts/* \
-            --title "Tablet ${GITHUB_REF_NAME#v}" \
-            --generate-notes \
-            --verify-tag
+    with:
+      name: tablet
+      bins: tablet tablet-board
+      build-args: -p tablet -p tablet-board
+      include: packaging/completions packaging/man packaging/systemd packaging/polkit packaging/examples
+      test: true

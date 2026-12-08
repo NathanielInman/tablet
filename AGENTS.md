@@ -32,7 +32,9 @@ for whatever you change.
 `cargo clippy --workspace --all-targets -- -D warnings` and `tools/e2e.sh`
 (the real daemon, bar and CLI against `tools/fake-openvpn3.py` on a private
 bus; CI runs it too). CI also runs `cargo deny check`. The drawer needs
-gtk4-layer-shell; `.github/scripts/gtk4-layer-shell.sh` is how CI gets it.
+gtk4-layer-shell; CI builds it with bar-anchor's `gtk4-layer-shell` action,
+and a `v*` tag is released by bar-anchor's shared release workflow after
+this repo's own checks (`.github/workflows/release.yml`).
 
 Parsers are pure functions over plain data and are tested against recorded
 samples in `crates/tablet-core/fixtures/` (busctl `GetAll` dumps of
@@ -133,8 +135,11 @@ what a port still owes; CI and the pre-push hook hold it to `platforms`.
 - Install the hook once per clone, and again when it changes: `install -m755
   .githooks/pre-push "$(git rev-parse --git-common-dir)/hooks/pre-push"`. Never
   point `core.hooksPath` into the work tree: a branch checked out to be
-  reviewed could then bring a hook of its own and run it. Before a push it
-  runs clippy for every platform listed (needs
+  reviewed could then bring a hook of its own and run it (the hook's own
+  comment suggests `core.hooksPath`; this repo does not). The hook is a
+  verbatim copy of bar-anchor's `tools/pre-push`: change it there and copy
+  it here. Before a push it checks the format, then runs clippy for every
+  platform listed, the host natively and the others by target (needs
   `rustup target add x86_64-pc-windows-gnu aarch64-apple-darwin` and, for
   crates with C code, `mingw-w64-gcc`). A failure there is a broken build on
   that platform: fix it, don't push past it with `--no-verify`.

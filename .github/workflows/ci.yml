@@ -40,8 +40,6 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-latest, windows-latest]
-    env:
-      PKG_CONFIG_PATH: /usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -64,7 +62,8 @@ jobs:
           EOF
       - name: Linux libraries
         if: runner.os == 'Linux'
-        run: .github/scripts/gtk4-layer-shell.sh
+        timeout-minutes: 15
+        uses: NathanielInman/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.0
       - name: Build
         run: cargo build --workspace --locked
       - name: Test
