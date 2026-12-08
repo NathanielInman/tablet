@@ -16,7 +16,7 @@
 
 <p align="center">
   <a href="https://github.com/NathanielInman/tablet/actions/workflows/ci.yml"><img src="https://github.com/NathanielInman/tablet/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/status-early%20(0.1)-ebcb8b" alt="Early, version 0.1">
+  <img src="https://img.shields.io/badge/status-early%20(0.3)-ebcb8b" alt="Early, version 0.3">
   <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
@@ -109,7 +109,7 @@ way. Reconnecting a tunnel that works takes a second press on the button too.
 
 ## Install
 
-Tablet is at 0.2. It runs on Linux with Wayland and drives
+Tablet is at 0.3. It runs on Linux with Wayland and drives
 [openvpn3-linux](https://github.com/OpenVPN/openvpn3-linux) (the client for
 OpenVPN's Access Server and CloudConnexa; on Arch it is the `openvpn3` AUR
 package). Under Hyprland the drawer opens at the icon you clicked; under sway
